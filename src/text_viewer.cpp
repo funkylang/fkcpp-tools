@@ -44,6 +44,9 @@ struct viewed_file {
 // line stripped (CRLF files render clean), an empty file yields NO lines
 // (the band then clears to blank — TEDI shows an empty page the same way).
 std::vector<std::string> split_into_lines(const std::string &text) {
+  if (text.empty()) {
+    return {};  // no content, no lines — not one phantom empty row
+  }
   std::vector<std::string> lines;
   std::size_t line_start = 0;
   while (line_start <= text.size()) {
@@ -60,8 +63,7 @@ std::vector<std::string> split_into_lines(const std::string &text) {
     }
     line_start = line_feed + 1;
   }
-  if (!lines.empty() && lines.back().empty() && text.size() > 0 &&
-      text.back() == '\n') {
+  if (!lines.empty() && lines.back().empty() && text.back() == '\n') {
     lines.pop_back();  // the final LF ends the last line, it adds no blank
   }
   return lines;
@@ -91,6 +93,12 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
       continue;  // minimized: the band collapsed to its title line
     }
     terminal.clear_region(window.x, window.y + 1, window.width, band_rows);
+    // The horizontal scroll offset is constant across the band's rows;
+    // clamped PER LINE below — a short line ends before the offset of a
+    // long one, and substr past its size throws (the review caught the
+    // crash: scrolling right on mixed-length files killed the app).
+    const std::size_t column_offset =
+        static_cast<std::size_t>(window.first_visible_column - 1);
     for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
       const int logical_row = window.first_visible_row + row_in_band;
       if (logical_row > static_cast<int>(file.lines.size())) {
@@ -98,10 +106,8 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
       }
       const std::string &line = file.lines[static_cast<std::size_t>(
           logical_row - 1)];
-      const std::size_t column_offset =
-          static_cast<std::size_t>(window.first_visible_column - 1);
       terminal.draw_text(window.x, window.y + 1 + row_in_band,
-                         line.substr(column_offset,
+                         line.substr(std::min(column_offset, line.size()),
                                      static_cast<std::size_t>(window.width)));
     }
   }
