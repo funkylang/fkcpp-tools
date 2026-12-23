@@ -1,0 +1,2 @@
+# Build output (the Makefile's bin/ target).
+bin/

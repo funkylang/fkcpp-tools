@@ -1,0 +1,230 @@
+// text_viewer — a simple TEDI-shaped text viewer for the fkcpp-tools
+// project: Terminal + WindowManager from fkcpp, app-owned io, NO editing.
+//
+// The shape follows TEDI (new_tedi/main.fky) minus every editing feature:
+// terminal init with mouse reporting on CLICKS (TEDI's MOUSE_REPORTING =
+// CLICKS — the title-bar buttons and click routing need it), key wiring
+// through the library-exported create_key_events handler, one window per
+// file argument titled with its path, cursor-less windows so the WM's
+// navigation keys SCROLL the band, a File>Quit / Help>About menu bar, load
+// errors as message-line reports (TEDI's show_error_message shape), and
+// the content painted into each window's band from the current colour
+// scheme every pass. Ctrl-Q requests exit; the loop is never left (§13).
+//
+// Usage: text_viewer FILE...
+
+#include <fkcpp/downcast.hpp>
+#include <fkcpp/file_operations.hpp>
+#include <fkcpp/io_object.hpp>
+#include <fkcpp/key_scan.hpp>
+#include <fkcpp/terminal.hpp>
+#include <fkcpp/wm/window_manager.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+// The canonical template's namespace style (examples/minimal_editor.cpp):
+// one using-directive, then io::/term::/wm:: resolve directly.
+using namespace fkcpp;
+
+namespace {
+
+// One viewed file: the path as given, its lines, and the WM window showing
+// it (the WM owns windows — the pointer is an observation, not ownership).
+struct viewed_file {
+  std::string path;
+  std::vector<std::string> lines;
+  fkcpp::wm::Window* window = nullptr;
+};
+
+// Split loaded text into display lines: LF-separated, a trailing CR per
+// line stripped (CRLF files render clean), an empty file yields NO lines
+// (the band then clears to blank — TEDI shows an empty page the same way).
+std::vector<std::string> split_into_lines(const std::string &text) {
+  std::vector<std::string> lines;
+  std::size_t line_start = 0;
+  while (line_start <= text.size()) {
+    const std::size_t line_feed = text.find('\n', line_start);
+    std::size_t line_end =
+        line_feed == std::string::npos ? text.size() : line_feed;
+    std::string line = text.substr(line_start, line_end - line_start);
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    lines.push_back(line);
+    if (line_feed == std::string::npos) {
+      break;
+    }
+    line_start = line_feed + 1;
+  }
+  if (!lines.empty() && lines.back().empty() && text.size() > 0 &&
+      text.back() == '\n') {
+    lines.pop_back();  // the final LF ends the last line, it adds no blank
+  }
+  return lines;
+}
+
+// Paint every viewed file's visible band from the current scheme: clear
+// the band (rows below the title bar), then draw the lines starting at the
+// window's first_visible_row — the WM's move operations keep that scroll
+// state current, and re-clearing every pass is what leaves no residue when
+// the view scrolls or the terminal resizes. The Canvas diff turns identical
+// repaints into silence. Lines clip to the band's width; horizontal scroll
+// (first_visible_column) applies the same way vertical does.
+void paint_all_bands(fkcpp::term::Terminal &terminal,
+                     const fkcpp::wm::WindowManager &windows,
+                     const std::vector<viewed_file> &files) {
+  const fkcpp::wm::colour_scheme &scheme = windows.current_colour_scheme();
+  terminal.set_bg_color(scheme.background_colour);
+  terminal.set_fg_color(scheme.text_colour);
+  terminal.clear_text_attributes();
+  for (const viewed_file &file : files) {
+    if (file.window == nullptr) {
+      continue;  // closed by its button: the observation was nulled
+    }
+    const fkcpp::wm::Window &window = *file.window;
+    const int band_rows = window.height - 1;  // the title bar is row zero
+    if (band_rows <= 0) {
+      continue;  // minimized: the band collapsed to its title line
+    }
+    terminal.clear_region(window.x, window.y + 1, window.width, band_rows);
+    for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
+      const int logical_row = window.first_visible_row + row_in_band;
+      if (logical_row > static_cast<int>(file.lines.size())) {
+        break;  // past the end: the clear already blanked the rest
+      }
+      const std::string &line = file.lines[static_cast<std::size_t>(
+          logical_row - 1)];
+      const std::size_t column_offset =
+          static_cast<std::size_t>(window.first_visible_column - 1);
+      terminal.draw_text(window.x, window.y + 1 + row_in_band,
+                         line.substr(column_offset,
+                                     static_cast<std::size_t>(window.width)));
+    }
+  }
+}
+
+}  // namespace
+
+int main(int argument_count, char **arguments) {
+  if (argument_count < 2) {
+    std::cerr << "usage: text_viewer FILE...\n";
+    return EXIT_FAILURE;
+  }
+
+  fkcpp::io::IoObject io;
+
+  // Mouse reporting on CLICKS before initialize (TEDI parity): the title-
+  // bar buttons paint only when reporting is enabled (do_show_mouse_ui),
+  // and the click routing needs reported events to act on.
+  fkcpp::term::Terminal terminal;
+  terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::clicks;
+  try {
+    terminal.initialize(io);
+  } catch (const std::exception &error) {
+    io.log(std::string("text_viewer: ") + error.what());
+    return EXIT_FAILURE;
+  }
+
+  // Key wiring: one visible registration of the library-exported complete
+  // handler (the canonical template's shape).
+  io.start_reading(terminal.input_fd);
+  io.register_handler(terminal.input_fd, io::read_event_type,
+                      &term::create_key_events);
+
+  fkcpp::wm::WindowManager windows(terminal);
+
+  // The menu bar (TEDI's File/Help shape minus the editing entries): Quit
+  // requests exit from anywhere in the loop; About shows the plain
+  // identification dialog. Callbacks fire through the WM's menu routing —
+  // keyboard shortcuts AND mouse clicks both arrive here.
+  windows.add_menu("File", {{"Quit application (ctrl-q)",
+                             [&io] { io.exit(EXIT_SUCCESS); }}});
+  windows.add_menu("Help", {{"About", [&windows] {
+    windows.open_dialog(fkcpp::wm::Dialog{
+        "About", {"text_viewer 0.1", "a simple text viewer",
+                  "the fkcpp-tools project"}});
+  }}});
+
+  // One window per file argument; load failures report through the message
+  // line and leave an empty window (TEDI's show_error_message + empty-page
+  // shape). Cursor-less windows: navigation SCROLLS the band.
+  std::vector<viewed_file> files;
+  // Reserve first: the on_close lambdas below capture references to the
+  // vector's elements, and a reallocation would dangle them.
+  files.reserve(static_cast<std::size_t>(argument_count - 1));
+  for (int i = 1; i < argument_count; ++i) {
+    files.push_back(viewed_file{});
+    viewed_file &file = files.back();  // stable: the capacity is reserved
+    file.path = arguments[i];
+    try {
+      const std::string loaded = fkcpp::posix::load_file(file.path);
+      file.lines = split_into_lines(loaded);
+    } catch (const std::exception &error) {
+      windows.show_message(0, 5, "could not load " + file.path);
+      io.log("text_viewer: " + file.path + ": " + error.what());
+    }
+    file.window = &windows.create_window(file.path);
+    // The WM owns the windows: a CLOSE-button press destroys one under the
+    // app's feet, so the notification nulls the observation instead of
+    // leaving a dangling pointer for the paint pass.
+    file.window->on_close = [&file] { file.window = nullptr; };
+    int longest_line = 0;
+    for (const std::string &line : file.lines) {
+      longest_line = std::max(longest_line, static_cast<int>(line.size()));
+    }
+    file.window->content_height = static_cast<int>(file.lines.size());
+    // The extent lets the WM's move operations scroll the band — vertical
+    // via first_visible_row, horizontal via first_visible_column (the
+    // painter honours both). Byte-measured like fkcpp's other v1 text
+    // geometry: non-ASCII lines over-measure slightly, the known limit.
+    file.window->content_width = longest_line;
+  }
+
+  auto flush = [&]() {
+    // The WM's update IS the paint pass AND the diff emitter (§12 ruling
+    // 2): it paints title bars, menu bar, buttons, messages and dialogs
+    // into the Canvas over the app's band paints, then returns the
+    // Terminal's escape diff of everything. One call, one write.
+    std::string output = windows.update();
+    if (!output.empty()) {
+      io.write(output);
+    }
+  };
+
+  // The first pass: paint the bands, then let the WM lay out and emit.
+  paint_all_bands(terminal, windows, files);
+  flush();
+
+  for (;;) {
+    try {
+      auto events = io.get_events();  // may terminate the process from inside
+      io.handle_events(events);       // runs the read->key transform in place
+
+      for (auto &event : events) {
+        if (windows.handle_event(*event)) {
+          continue;  // WM business: dialog grab, menus, buttons, navigation
+        }
+        if (event->type != io::key_event_type) {
+          continue;
+        }
+        const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
+        if (key_event->code == term::KC::CTRL_Q) {
+          io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
+        }
+      }
+
+      // Repaint every band from the (possibly scrolled/resized) state, then
+      // emit whatever changed (TEDI's update_terminal shape).
+      paint_all_bands(terminal, windows, files);
+      flush();
+    } catch (const std::exception &e) {
+      // Funky exit_on_error pattern: the loop is NOT left — request orderly
+      // termination with the error text and keep pumping.
+      io.exit(EXIT_FAILURE, e.what());
+    }
+  }
+}
