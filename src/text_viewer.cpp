@@ -128,6 +128,10 @@ int main(int argument_count, char **arguments) {
     io.log(std::string("text_viewer: ") + error.what());
     return EXIT_FAILURE;
   }
+  // A full-screen viewer owns the surface — the hardware cursor blinks at
+  // (0,0) otherwise (TEDI switches it off every pass; fkcpp's desired-state
+  // model needs the request once, update() emits the change).
+  terminal.hide_cursor();
 
   // Key wiring: one visible registration of the library-exported complete
   // handler (the canonical template's shape).
@@ -143,10 +147,15 @@ int main(int argument_count, char **arguments) {
   // keyboard shortcuts AND mouse clicks both arrive here.
   windows.add_menu("File", {{"Quit application (ctrl-q)",
                              [&io] { io.exit(EXIT_SUCCESS); }}});
+  // TEDI's About shape: the identification lines plus an Ok button (Funky's
+  // okay_dialog / push_button("Ok" = OKAY)) — ENTER or SPACE fires it (focus
+  // initializes to the first widget, the button), ESC cancels as always.
   windows.add_menu("Help", {{"About", [&windows] {
     windows.open_dialog(fkcpp::wm::Dialog{
-        "About", {"text_viewer 0.1", "a simple text viewer",
-                  "the fkcpp-tools project"}});
+        "About",
+        {"text_viewer 0.1", "a simple text viewer",
+         "the fkcpp-tools project",
+         std::vector<fkcpp::wm::dialog_push_button>{{"Ok", '\0', nullptr}}}});
   }}});
 
   // One window per file argument; load failures report through the message
