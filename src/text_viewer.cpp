@@ -32,13 +32,40 @@ using namespace fkcpp;
 
 namespace {
 
-// One viewed file: the path as given, its lines, and the WM window showing
-// it (the WM owns windows — the pointer is an observation, not ownership).
+// TEDI's line-number grey verbatim (basic/io/colours.fky: GREY 0x808080) —
+// fkcpp's palette carries light/dark greys but not this mid one, so the
+// viewer owns the gutter colour app-side. TEDI hard-codes it across all
+// colour sets (no scheme adaptation), and so do we.
+constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
+
+// One viewed file: the path as given, its lines, the toggle state (TEDI's
+// per-page info flag — each file remembers its own choice), and the WM
+// window showing it (the WM owns windows — the pointer is an observation,
+// not ownership).
 struct viewed_file {
   std::string path;
   std::vector<std::string> lines;
+  bool show_line_numbers = false;
   fkcpp::wm::Window* window = nullptr;
 };
+
+// TEDI's gutter geometry (get_decoration_width + add_line_number): the
+// line count's digit width for the right-aligned number, plus one space
+// separator. Zero when the toggle is off — the text owns the full band.
+int line_number_gutter_width(const viewed_file &file) {
+  if (!file.show_line_numbers) {
+    return 0;
+  }
+  return static_cast<int>(std::to_string(file.lines.size()).size()) + 1;
+}
+
+// The number right-aligned in `width` columns — Funky's
+// pad_left(line_no decoration_width-1) from add_line_number.
+std::string pad_left(int number, int width) {
+  const std::string digits = std::to_string(number);
+  const int padding = std::max(0, width - static_cast<int>(digits.size()));
+  return std::string(static_cast<std::size_t>(padding), ' ') + digits;
+}
 
 // Split loaded text into display lines: LF-separated, a trailing CR per
 // line stripped (CRLF files render clean), an empty file yields NO lines
@@ -99,6 +126,7 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
     // crash: scrolling right on mixed-length files killed the app).
     const std::size_t column_offset =
         static_cast<std::size_t>(window.first_visible_column - 1);
+    const int gutter = line_number_gutter_width(file);
     for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
       const int logical_row = window.first_visible_row + row_in_band;
       if (logical_row > static_cast<int>(file.lines.size())) {
@@ -106,9 +134,19 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
       }
       const std::string &line = file.lines[static_cast<std::size_t>(
           logical_row - 1)];
-      terminal.draw_text(window.x, window.y + 1 + row_in_band,
+      if (gutter > 0) {
+        // TEDI's add_line_number: GREY number right-aligned in the digit
+        // columns, then the space separator; the text colour returns for
+        // the line itself.
+        terminal.set_fg_color(LINE_NUMBER_GREY);
+        terminal.draw_text(window.x, window.y + 1 + row_in_band,
+                           pad_left(logical_row, gutter - 1) + " ");
+        terminal.set_fg_color(scheme.text_colour);
+      }
+      terminal.draw_text(window.x + gutter, window.y + 1 + row_in_band,
                          line.substr(std::min(column_offset, line.size()),
-                                     static_cast<std::size_t>(window.width)));
+                                     static_cast<std::size_t>(window.width -
+                                                              gutter)));
     }
   }
 }
@@ -147,23 +185,6 @@ int main(int argument_count, char **arguments) {
 
   fkcpp::wm::WindowManager windows(terminal);
 
-  // The menu bar (TEDI's File/Help shape minus the editing entries): Quit
-  // requests exit from anywhere in the loop; About shows the plain
-  // identification dialog. Callbacks fire through the WM's menu routing —
-  // keyboard shortcuts AND mouse clicks both arrive here.
-  windows.add_menu("File", {{"Quit application (ctrl-q)",
-                             [&io] { io.exit(EXIT_SUCCESS); }}});
-  // TEDI's About shape: the identification lines plus an Ok button (Funky's
-  // okay_dialog / push_button("Ok" = OKAY)) — ENTER or SPACE fires it (focus
-  // initializes to the first widget, the button), ESC cancels as always.
-  windows.add_menu("Help", {{"About", [&windows] {
-    windows.open_dialog(fkcpp::wm::Dialog{
-        "About",
-        {"text_viewer 0.1", "a simple text viewer",
-         "the fkcpp-tools project",
-         std::vector<fkcpp::wm::dialog_push_button>{{"Ok", '\0', nullptr}}}});
-  }}});
-
   // One window per file argument; load failures report through the message
   // line and leave an empty window (TEDI's show_error_message + empty-page
   // shape). Cursor-less windows: navigation SCROLLS the band.
@@ -199,6 +220,40 @@ int main(int argument_count, char **arguments) {
     file.window->content_width = longest_line;
   }
 
+  // TEDI's toggle_line_numbers flips the CURRENT page's per-file flag; the
+  // viewer's command context is the focused window — mapped back to its
+  // file. No focus, nothing happens (TEDI: no page, no toggle). Both the
+  // View menu item and F6 arrive here. (TEDI refuses the toggle in plain-
+  // text mode; the viewer has no such mode.)
+  auto toggle_line_numbers = [&windows, &files] {
+    fkcpp::wm::Window *focused_window = windows.focused_window();
+    if (focused_window == nullptr) {
+      return;
+    }
+    for (viewed_file &file : files) {
+      if (file.window == focused_window) {
+        file.show_line_numbers = !file.show_line_numbers;
+        return;
+      }
+    }
+  };
+
+  // The menu bar in TEDI's order — File, View, Help — minus the editing
+  // entries: Quit requests exit from anywhere in the loop; View carries
+  // the line-numbers toggle (TEDI's "Line numbers (F6)" label convention);
+  // About shows TEDI's okay_dialog shape. Callbacks fire through the WM's
+  // menu routing — keyboard shortcuts AND mouse clicks both arrive here.
+  windows.add_menu("File", {{"Quit application (ctrl-q)",
+                             [&io] { io.exit(EXIT_SUCCESS); }}});
+  windows.add_menu("View", {{"Line numbers (F6)", toggle_line_numbers}});
+  windows.add_menu("Help", {{"About", [&windows] {
+    windows.open_dialog(fkcpp::wm::Dialog{
+        "About",
+        {"text_viewer 0.1", "a simple text viewer",
+         "the fkcpp-tools project",
+         std::vector<fkcpp::wm::dialog_push_button>{{"Ok", '\0', nullptr}}}});
+  }}});
+
   auto flush = [&]() {
     // The WM's update IS the paint pass AND the diff emitter (§12 ruling
     // 2): it paints title bars, menu bar, buttons, messages and dialogs
@@ -229,6 +284,8 @@ int main(int argument_count, char **arguments) {
         const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
         if (key_event->code == term::KC::CTRL_Q) {
           io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
+        } else if (key_event->code == term::KC::F6) {
+          toggle_line_numbers();  // TEDI's F6 binding for the View toggle
         }
       }
 
