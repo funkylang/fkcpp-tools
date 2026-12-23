@@ -238,12 +238,63 @@ int main(int argument_count, char **arguments) {
     }
   };
 
+  // TEDI's $reload (new_tedi/editor.fky:3102, "reloads the current
+  // document") re-runs the focused page's filename through the load path.
+  // This viewer loads synchronously, so the same shape is: re-read the
+  // focused file, swap in the new lines, and refresh the owner-data extents
+  // (content_height/width — the WM never assigns those). The scroll stays
+  // where it is, clamped into the new valid range — an adaptation: TEDI
+  // re-enters its async job path; flagged. A failed re-read keeps the old
+  // content and reports through the message line + log, the startup
+  // load-failure shape. File menu item AND ctrl-r arrive here; no focus,
+  // nothing happens (TEDI: no page, no reload).
+  auto reload_focused_file = [&io, &wm, &files] {
+    fkcpp::wm::Window *focused_window = wm.focused_window();
+    if (focused_window == nullptr) {
+      return;
+    }
+    for (viewed_file &file : files) {
+      if (file.window != focused_window) {
+        continue;
+      }
+      try {
+        const std::string loaded = fkcpp::posix::load_file(file.path);
+        file.lines = split_into_lines(loaded);
+        int longest_line = 0;
+        for (const std::string &line : file.lines) {
+          longest_line = std::max(longest_line, static_cast<int>(line.size()));
+        }
+        file.window->content_height = static_cast<int>(file.lines.size());
+        file.window->content_width = longest_line;
+        // Clamp the scroll into the range the new content supports: a
+        // reloaded file that shrank would otherwise leave the band past its
+        // end (blank until the user scrolls back).
+        const int band_rows = file.window->height - 1;
+        const int max_first_row =
+            std::max(1, static_cast<int>(file.lines.size()) - band_rows + 1);
+        if (file.window->first_visible_row > max_first_row) {
+          file.window->first_visible_row = max_first_row;
+        }
+        const int max_first_column =
+            std::max(1, longest_line - file.window->width + 1);
+        if (file.window->first_visible_column > max_first_column) {
+          file.window->first_visible_column = max_first_column;
+        }
+      } catch (const std::exception &error) {
+        wm.show_message(0, 5, "could not re-read " + file.path);
+        io.log("text_viewer: " + file.path + ": " + error.what());
+      }
+      return;
+    }
+  };
+
   // The menu bar in TEDI's order — File, View, Help — minus the editing
   // entries: Quit requests exit from anywhere in the loop; View carries
   // the line-numbers toggle (TEDI's "Line numbers (F6)" label convention);
   // About shows TEDI's okay_dialog shape. Callbacks fire through the WM's
   // menu routing — keyboard shortcuts AND mouse clicks both arrive here.
-  wm.add_menu("File", {{"Quit application (ctrl-q)",
+  wm.add_menu("File", {{"Reread (ctrl-r)", reload_focused_file},
+                       {"Quit application (ctrl-q)",
                         [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu("View", {{"Line numbers (F6)", toggle_line_numbers}});
   wm.add_menu("Help", {{"About", [&wm] {
@@ -287,6 +338,8 @@ int main(int argument_count, char **arguments) {
           io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
         } else if (key_event->code == term::KC::F6) {
           toggle_line_numbers();  // TEDI's F6 binding for the View toggle
+        } else if (key_event->code == term::KC::CTRL_R) {
+          reload_focused_file();  // TEDI's reload of the current document
         }
       }
 
