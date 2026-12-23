@@ -46,7 +46,7 @@ struct viewed_file {
   std::string path;
   std::vector<std::string> lines;
   bool show_line_numbers = false;
-  fkcpp::wm::Window* window = nullptr;
+  fkcpp::wm::Window *window = nullptr;
 };
 
 // TEDI's gutter geometry (get_decoration_width + add_line_number): the
@@ -104,9 +104,9 @@ std::vector<std::string> split_into_lines(const std::string &text) {
 // repaints into silence. Lines clip to the band's width; horizontal scroll
 // (first_visible_column) applies the same way vertical does.
 void paint_all_bands(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &windows,
+                     const fkcpp::wm::WindowManager &wm,
                      const std::vector<viewed_file> &files) {
-  const fkcpp::wm::colour_scheme &scheme = windows.current_colour_scheme();
+  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
   terminal.set_bg_color(scheme.background_colour);
   terminal.set_fg_color(scheme.text_colour);
   terminal.clear_text_attributes();
@@ -132,8 +132,8 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
       if (logical_row > static_cast<int>(file.lines.size())) {
         break;  // past the end: the clear already blanked the rest
       }
-      const std::string &line = file.lines[static_cast<std::size_t>(
-          logical_row - 1)];
+      const std::string &line =
+          file.lines[static_cast<std::size_t>(logical_row - 1)];
       if (gutter > 0) {
         // TEDI's add_line_number: GREY number right-aligned in the digit
         // columns, then the space separator; the text colour returns for
@@ -143,10 +143,10 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
                            pad_left(logical_row, gutter - 1) + " ");
         terminal.set_fg_color(scheme.text_colour);
       }
-      terminal.draw_text(window.x + gutter, window.y + 1 + row_in_band,
-                         line.substr(std::min(column_offset, line.size()),
-                                     static_cast<std::size_t>(window.width -
-                                                              gutter)));
+      terminal.draw_text(
+          window.x + gutter, window.y + 1 + row_in_band,
+          line.substr(std::min(column_offset, line.size()),
+                      static_cast<std::size_t>(window.width - gutter)));
     }
   }
 }
@@ -183,7 +183,7 @@ int main(int argument_count, char **arguments) {
   io.register_handler(terminal.input_fd, io::read_event_type,
                       &term::create_key_events);
 
-  fkcpp::wm::WindowManager windows(terminal);
+  fkcpp::wm::WindowManager wm(terminal);
 
   // One window per file argument; load failures report through the message
   // line and leave an empty window (TEDI's show_error_message + empty-page
@@ -200,10 +200,10 @@ int main(int argument_count, char **arguments) {
       const std::string loaded = fkcpp::posix::load_file(file.path);
       file.lines = split_into_lines(loaded);
     } catch (const std::exception &error) {
-      windows.show_message(0, 5, "could not load " + file.path);
+      wm.show_message(0, 5, "could not load " + file.path);
       io.log("text_viewer: " + file.path + ": " + error.what());
     }
-    file.window = &windows.create_window(file.path);
+    file.window = &wm.create_window(file.path);
     // The WM owns the windows: a CLOSE-button press destroys one under the
     // app's feet, so the notification nulls the observation instead of
     // leaving a dangling pointer for the paint pass.
@@ -225,8 +225,8 @@ int main(int argument_count, char **arguments) {
   // file. No focus, nothing happens (TEDI: no page, no toggle). Both the
   // View menu item and F6 arrive here. (TEDI refuses the toggle in plain-
   // text mode; the viewer has no such mode.)
-  auto toggle_line_numbers = [&windows, &files] {
-    fkcpp::wm::Window *focused_window = windows.focused_window();
+  auto toggle_line_numbers = [&wm, &files] {
+    fkcpp::wm::Window *focused_window = wm.focused_window();
     if (focused_window == nullptr) {
       return;
     }
@@ -243,30 +243,31 @@ int main(int argument_count, char **arguments) {
   // the line-numbers toggle (TEDI's "Line numbers (F6)" label convention);
   // About shows TEDI's okay_dialog shape. Callbacks fire through the WM's
   // menu routing — keyboard shortcuts AND mouse clicks both arrive here.
-  windows.add_menu("File", {{"Quit application (ctrl-q)",
-                             [&io] { io.exit(EXIT_SUCCESS); }}});
-  windows.add_menu("View", {{"Line numbers (F6)", toggle_line_numbers}});
-  windows.add_menu("Help", {{"About", [&windows] {
-    windows.open_dialog(fkcpp::wm::Dialog{
-        "About",
-        {"text_viewer 0.1", "a simple text viewer",
-         "the fkcpp-tools project",
-         std::vector<fkcpp::wm::dialog_push_button>{{"Ok", '\0', nullptr}}}});
-  }}});
+  wm.add_menu("File", {{"Quit application (ctrl-q)",
+                        [&io] { io.exit(EXIT_SUCCESS); }}});
+  wm.add_menu("View", {{"Line numbers (F6)", toggle_line_numbers}});
+  wm.add_menu("Help", {{"About", [&wm] {
+                          wm.open_dialog(fkcpp::wm::Dialog{
+                              "About",
+                              {"text_viewer 0.1", "a simple text viewer",
+                               "the fkcpp-tools project",
+                               std::vector<fkcpp::wm::dialog_push_button>{
+                                   {"Ok", '\0', nullptr}}}});
+                        }}});
 
   auto flush = [&]() {
     // The WM's update IS the paint pass AND the diff emitter (§12 ruling
     // 2): it paints title bars, menu bar, buttons, messages and dialogs
     // into the Canvas over the app's band paints, then returns the
     // Terminal's escape diff of everything. One call, one write.
-    std::string output = windows.update();
+    std::string output = wm.update();
     if (!output.empty()) {
       io.write(output);
     }
   };
 
   // The first pass: paint the bands, then let the WM lay out and emit.
-  paint_all_bands(terminal, windows, files);
+  paint_all_bands(terminal, wm, files);
   flush();
 
   for (;;) {
@@ -275,7 +276,7 @@ int main(int argument_count, char **arguments) {
       io.handle_events(events);       // runs the read->key transform in place
 
       for (auto &event : events) {
-        if (windows.handle_event(*event)) {
+        if (wm.handle_event(*event)) {
           continue;  // WM business: dialog grab, menus, buttons, navigation
         }
         if (event->type != io::key_event_type) {
@@ -291,7 +292,7 @@ int main(int argument_count, char **arguments) {
 
       // Repaint every band from the (possibly scrolled/resized) state, then
       // emit whatever changed (TEDI's update_terminal shape).
-      paint_all_bands(terminal, windows, files);
+      paint_all_bands(terminal, wm, files);
       flush();
     } catch (const std::exception &e) {
       // Funky exit_on_error pattern: the loop is NOT left — request orderly

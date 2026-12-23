@@ -1,0 +1,10 @@
+# fkcpp formatting rules — fully automatic 80-column enforcement.
+# Run: clang-format -i <file>
+BasedOnStyle: Google
+ColumnLimit: 80          # the rule this enforces
+IndentWidth: 2           # project convention
+PointerAlignment: Left   # Type* ptr, not Type *ptr
+AccessModifierOffset: -1 # public:/private: at class body indent
+SortIncludes: false      # never reorder includes — keep our grouping
+ReflowComments: true     # wrap long comments (needed for 80-col rule)
+MaxEmptyLinesToKeep: 1
