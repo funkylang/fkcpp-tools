@@ -165,7 +165,7 @@ int main(int argument_count, char **arguments) {
   // bar buttons paint only when reporting is enabled (do_show_mouse_ui),
   // and the click routing needs reported events to act on.
   fkcpp::term::Terminal terminal;
-  terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::clicks;
+  terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::CLICKS;
   try {
     terminal.initialize(io);
   } catch (const std::exception &error) {
