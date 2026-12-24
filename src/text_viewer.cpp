@@ -169,8 +169,17 @@ int main(int argument_count, char **arguments) {
   try {
     terminal.initialize(io);
   } catch (const std::exception &error) {
-    io.log(std::string("text_viewer: ") + error.what());
-    return EXIT_FAILURE;
+    // §13 shape: post the request WITH the error — attempt_exit announces
+    // "ERROR: <what> - exiting" at FIRE time through the protocol's own
+    // channel (no separate log line), finalizes whatever initialize
+    // registered, and terminates from inside get_events. Nothing returns
+    // from main here; this is the same loop shape as everywhere else —
+    // the application never leaves it on its own.
+    io.exit(EXIT_FAILURE, std::string("text_viewer: ") + error.what());
+    for (;;) {
+      auto events = io.get_events();  // attempt_exit fires on the first pass
+      (void)events;
+    }
   }
   // A full-screen viewer owns the surface — the hardware cursor blinks at
   // (0,0) otherwise (TEDI switches it off every pass; fkcpp's desired-state
