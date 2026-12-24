@@ -9,7 +9,7 @@
 // navigation keys SCROLL the band, a File>Quit / Help>About menu bar, load
 // errors as message-line reports (TEDI's show_error_message shape), and
 // the content painted into each window's band from the current colour
-// scheme every pass. Ctrl-Q requests exit; the loop is never left (§13).
+// scheme every pass. Ctrl-Q requests exit; the loop is never left.
 //
 // Usage: text_viewer FILE...
 
@@ -169,12 +169,12 @@ int main(int argument_count, char **arguments) {
   try {
     terminal.initialize(io);
   } catch (const std::exception &error) {
-    // §13 shape: post the request WITH the error — attempt_exit announces
-    // "ERROR: <what> - exiting" at FIRE time through the protocol's own
-    // channel (no separate log line), finalizes whatever initialize
-    // registered, and terminates from inside get_events. Nothing returns
-    // from main here; this is the same loop shape as everywhere else —
-    // the application never leaves it on its own.
+    // The protocol's failure shape: post the request WITH the error —
+    // attempt_exit announces "ERROR: <what> - exiting" at fire time
+    // (the error rides the protocol's own channel), finalizes whatever
+    // initialize registered, and terminates from inside get_events.
+    // Nothing returns from main here — the loop is never left from
+    // application code.
     io.exit(EXIT_FAILURE, std::string("text_viewer: ") + error.what());
     for (;;) {
       auto events = io.get_events();  // attempt_exit fires on the first pass
@@ -316,8 +316,8 @@ int main(int argument_count, char **arguments) {
                         }}});
 
   auto flush = [&]() {
-    // The WM's update IS the paint pass AND the diff emitter (§12 ruling
-    // 2): it paints title bars, menu bar, buttons, messages and dialogs
+    // The WM's update IS the paint pass AND the diff emitter:
+    // it paints title bars, menu bar, buttons, messages and dialogs
     // into the Canvas over the app's band paints, then returns the
     // Terminal's escape diff of everything. One call, one write.
     std::string output = wm.update();
