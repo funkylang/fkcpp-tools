@@ -1,0 +1,894 @@
+// dview — the review application on the fkcpp libraries.
+//
+// The review unit is a CHANGE SET: the uncommitted changes of the current
+// repository when git status shows any, else the files touched by HEAD's
+// most recent commit (Michael's ruling 2026-12-25). A file-list pane on
+// the left carries the set; selecting a row shows the file in the main
+// pane with changed lines marked. Per-file verdicts (none/seen/ok/needs-
+// changes) live in a sidecar store under .dview/ — reviewed files are
+// never touched, editing stays out of the tool's scope entirely.
+//
+// Usage: dview [PATH]   (PATH = repository root; default is the cwd)
+
+#include <fkcpp/downcast.hpp>
+#include <fkcpp/file_operations.hpp>
+#include <fkcpp/io_object.hpp>
+#include <fkcpp/key_scan.hpp>
+#include <fkcpp/terminal.hpp>
+#include <fkcpp/wm/window_manager.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+// The canonical template's namespace style (examples/minimal_editor.cpp):
+// one using-directive, then io::/term::/wm:: resolve directly.
+using namespace fkcpp;
+
+namespace {
+
+// TEDI's line-number grey verbatim (basic/io/colours.fky: GREY 0x808080) —
+// fkcpp's palette carries light/dark greys but not this mid one, so the
+// tool owns the gutter colour app-side. TEDI hard-codes it across all
+// colour sets (no scheme adaptation), and so do we.
+constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
+
+// The file-list pane's width in cells (fixed for v1; the WM's per-mille
+// shares allow user dragging later, but the layout starts here).
+constexpr int LIST_PANE_WIDTH = 30;
+
+// Per-file review verdicts — the state the sidecar store persists. The
+// cycle is none -> seen -> ok -> needs-changes -> none (keys o/s/n).
+enum class verdict { NONE, SEEN, OK, NEEDS_CHANGES };
+
+const char *verdict_label(verdict value) {
+  switch (value) {
+    case verdict::NONE:
+      return "";
+    case verdict::SEEN:
+      return "seen";
+    case verdict::OK:
+      return "ok";
+    case verdict::NEEDS_CHANGES:
+      return "changes!";
+  }
+  return "";
+}
+
+// One file of the review set. `lines` is the AFTER content (working tree
+// for pending changes, HEAD's commit for a committed change set);
+// `before_lines` is empty for added files and filled for modified ones —
+// the LCS diff runs against it at paint time. The verdict is the review
+// state; `changed_lines` marks the after-lines that differ (1-based row
+// numbers, -1 for removed lines shown in the before view).
+struct review_file {
+  std::string path;              // repo-relative, as git reports it
+  std::vector<std::string> lines;      // after content
+  std::vector<std::string> before_lines;  // empty = added file
+  bool is_added = false;         // not in the before tree
+  bool is_deleted = false;       // removed: shown from before content
+  verdict review_verdict = verdict::NONE;
+  fkcpp::wm::Window *window = nullptr;  // WM observation, may be nulled
+};
+
+// The resolved review set for one run: where the repo lives, what to
+// compare, and the files in scope.
+struct review_set {
+  std::string repo_path;         // absolute path of the repository root
+  std::string base_ref;          // "HEAD" or "" for working-tree compare
+  bool pending_changes = false;  // true: status showed >= 1 changed file
+  std::vector<review_file> files;
+  fkcpp::wm::Window *list_window = nullptr;  // WM observation, may be nulled
+  fkcpp::wm::Window *main_window = nullptr;  // WM observation, may be nulled
+};
+
+// ---------------------------------------------------------------------------
+// Declarations — every function main (and the definitions below) use.
+// ---------------------------------------------------------------------------
+
+// Run git with arguments in `repository`, capturing stdout; throws on a
+// non-zero exit or a spawn failure. The single git bridge of the tool.
+std::string run_git(const std::string &repository,
+                    const std::vector<std::string> &arguments);
+
+// Resolve the review set per Michael's default rule: `git status` shows
+// changed files -> those changes; otherwise HEAD's most recent commit.
+// Throws when the path is not a git repository or git fails.
+review_set resolve_review_set(const std::string &path_argument);
+
+// The sidecar store: .dview/review-state inside the repository. Load reads
+// verdicts keyed by repo-relative path; save writes them back. Failures
+// never kill the run — review state is best-effort, the files are sacred.
+void load_review_state(review_set &set);
+void save_review_state(const review_set &set);
+
+// The LCS line diff: for each after-line index (0-based), whether it is
+// changed/added relative to the before content. Deleted lines are marked
+// in a parallel structure for the before view (v1: shown as removed).
+struct line_diff {
+  std::vector<bool> after_changed;  // true = differs from before (or added)
+  std::vector<int> before_removed;  // 0-based before-line indices removed
+};
+
+line_diff compute_line_diff(const std::vector<std::string> &before,
+                            const std::vector<std::string> &after);
+
+int line_number_gutter_width(const review_file &file);
+
+std::string pad_left(int number, int width);
+
+std::vector<std::string> split_into_lines(const std::string &text);
+
+// Terminal bring-up: mouse reporting mode, initialize (the protocol's
+// failure shape — on error this posts the exit request and pumps until
+// attempt_exit terminates; it NEVER returns), cursor hidden, keys wired.
+void bring_up_terminal(fkcpp::io::IoObject &io,
+                       fkcpp::term::Terminal &terminal);
+
+// Build the two-pane layout: split the root vertically (list left, main
+// right), create both windows, wire close notifications. The list window
+// holds the file pane; the main window shows the selected file.
+void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set);
+
+// Paint the file-list pane: one row per review-set entry, with verdict
+// markers and selection highlight. The selected row is `selected_index`.
+void paint_file_list(fkcpp::term::Terminal &terminal,
+                     const fkcpp::wm::WindowManager &wm,
+                     const review_set &set, int selected_index);
+
+// Paint the main pane: the selected file's content with changed lines
+// marked (highlighted background). Line numbers in the gutter when
+// enabled for this file.
+void paint_main_content(fkcpp::term::Terminal &terminal,
+                        const fkcpp::wm::WindowManager &wm,
+                        const review_set &set, int selected_index);
+
+// The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
+void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                     review_set &set, int &selected_index);
+
+// Paint + emit one pass: the app's band paints, then the WM's update (the
+// paint pass AND the diff emitter) writes its escape diff through io.
+void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                   fkcpp::wm::WindowManager &wm, review_set &set,
+                   int selected_index);
+
+// The event loop: get_events → WM routing → app keys (ctrl-q, verdicts,
+// navigation) → repaint. Never left; errors request termination and keep
+// pumping.
+void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                    fkcpp::wm::WindowManager &wm, review_set &set,
+                    int &selected_index);
+
+}  // namespace
+
+int main(int argument_count, char **arguments) {
+  if (argument_count > 2) {
+    std::cerr << "usage: dview [PATH]\n";
+    return EXIT_FAILURE;
+  }
+
+  fkcpp::io::IoObject io;
+  // Log levels are application-specific (settled 2026-12-25): dview owns
+  // their meanings — today 1 = git/review failures, and logging is silent
+  // until a level is enabled, so the opt-in comes first (before bring-up:
+  // an initialize failure must still announce).
+  io.enable_logging(1);
+
+  fkcpp::term::Terminal terminal;
+  bring_up_terminal(io, terminal);
+
+  // Resolve the review set BEFORE the WM comes up — a bad path or git
+  // failure reports through the message line + log and exits cleanly.
+  std::string path_argument = (argument_count == 2) ? arguments[1] : ".";
+  review_set set;
+  try {
+    set = resolve_review_set(path_argument);
+  } catch (const std::exception &error) {
+    io.log(std::string("dview: ") + error.what());
+    std::cerr << "dview: " << error.what() << "\n";
+    return EXIT_FAILURE;
+  }
+
+  if (set.files.empty()) {
+    io.log("dview: no files to review (clean tree, no HEAD changes)");
+    std::cerr << "dview: nothing to review\n";
+    return EXIT_SUCCESS;
+  }
+
+  load_review_state(set);
+
+  fkcpp::wm::WindowManager wm(terminal);
+
+  build_review_layout(wm, set);
+
+  int selected_index = 0;
+  add_dview_menus(io, wm, set, selected_index);
+
+  update_screen(io, terminal, wm, set, selected_index);
+  run_event_loop(io, terminal, wm, set, selected_index);
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Definitions — after their use in main, per the house layout.
+// ---------------------------------------------------------------------------
+
+std::string run_git(const std::string &repository,
+                    const std::vector<std::string> &arguments) {
+  // Build the command line: git -C <repo> <args...>. Popen is not in the
+  // standard library; fork+exec with pipes is the portable shape. For v1
+  // we shell out through /bin/sh (the tool is local-only, no untrusted
+  // input) — a real process-spawn layer arrives when fkcpp's io grows it.
+  std::string command = "git -C '" + repository + "'";
+  for (const std::string &argument : arguments) {
+    command += " '" + argument + "'";
+  }
+  command += " 2>/dev/null";
+
+  FILE *pipe = popen(command.c_str(), "r");
+  if (pipe == nullptr) {
+    throw std::runtime_error("cannot spawn git");
+  }
+  std::string output;
+  char buffer[4096];
+  while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+    output += buffer;
+  }
+  int exit_status = pclose(pipe);
+  if (exit_status != 0) {
+    throw std::runtime_error("git command failed");
+  }
+  return output;
+}
+
+review_set resolve_review_set(const std::string &path_argument) {
+  review_set set;
+  // Resolve the repo root (git -C <path> rev-parse --show-toplevel throws
+  // when the path is not a repository — the guard we want).
+  set.repo_path = run_git(path_argument, {"rev-parse", "--show-toplevel"});
+  while (!set.repo_path.empty() && set.repo_path.back() == '\n') {
+    set.repo_path.pop_back();
+  }
+
+  // Michael's default rule: git status shows >= 1 changed file -> those
+  // changes; otherwise HEAD's most recent commit.
+  std::string status = run_git(set.repo_path, {"status", "--porcelain"});
+  set.pending_changes = !status.empty();
+
+  if (set.pending_changes) {
+    // Parse --porcelain: each line is "XY <path>" where XY are the staged/
+    // unstaged status codes. We care about the path and whether it's
+    // added (?), modified (M), or deleted (D).
+    std::size_t line_start = 0;
+    while (line_start <= status.size()) {
+      const std::size_t line_feed = status.find('\n', line_start);
+      if (line_feed == std::string::npos && line_start >= status.size()) {
+        break;
+      }
+      const std::size_t line_end =
+          line_feed == std::string::npos ? status.size() : line_feed;
+      const std::string line = status.substr(line_start, line_end - line_start);
+      if (line.size() >= 4) {
+        const char index_x = line[0];
+        const char index_y = line[1];
+        const std::string path = line.substr(3);
+        // Skip directories — only review files.
+        if (path.back() == '/') {
+          continue;
+        }
+        review_file file;
+        file.path = path;
+        file.is_added = (index_x == '?' && index_y == '?');
+        file.is_deleted = (index_x == 'D' || index_y == 'D');
+        set.files.push_back(file);
+      }
+      if (line_feed == std::string::npos) {
+        break;
+      }
+      line_start = line_feed + 1;
+    }
+    // Load the after content from the working tree (or HEAD for deleted).
+    for (review_file &file : set.files) {
+      try {
+        if (file.is_deleted) {
+          // Deleted: show the BEFORE content (from HEAD), marked removed.
+          const std::string before = run_git(
+              set.repo_path, {"show", "HEAD:" + file.path});
+          file.before_lines = split_into_lines(before);
+          file.lines = {};  // no after content
+        } else if (file.is_added) {
+          // Added: read from the working tree.
+          const std::string loaded = fkcpp::posix::load_file(
+              set.repo_path + "/" + file.path);
+          file.lines = split_into_lines(loaded);
+          file.before_lines = {};  // empty = added
+        } else {
+          // Modified: before from HEAD, after from the working tree.
+          const std::string before = run_git(
+              set.repo_path, {"show", "HEAD:" + file.path});
+          file.before_lines = split_into_lines(before);
+          const std::string after = fkcpp::posix::load_file(
+              set.repo_path + "/" + file.path);
+          file.lines = split_into_lines(after);
+        }
+      } catch (const std::exception &error) {
+        // A failed load leaves the file empty — the paint pass shows a
+        // blank band and the log carries the failure. The review set
+        // survives; the user can still walk through it.
+        fkcpp::io::IoObject temp_io;  // local logging for this scope
+        temp_io.enable_logging(1);
+        temp_io.log("dview: cannot load " + file.path + ": " + error.what());
+      }
+    }
+  } else {
+    // Clean tree: review HEAD's most recent commit. List the files it
+    // touched (git show --name-only HEAD), then for each, before = HEAD^,
+    // after = HEAD.
+    set.base_ref = "HEAD";
+    const std::string head_files = run_git(
+        set.repo_path, {"show", "--name-only", "--format=", "HEAD"});
+    std::size_t line_start = 0;
+    while (line_start <= head_files.size()) {
+      const std::size_t line_feed = head_files.find('\n', line_start);
+      if (line_feed == std::string::npos && line_start >= head_files.size()) {
+        break;
+      }
+      const std::size_t line_end =
+          line_feed == std::string::npos ? head_files.size() : line_feed;
+      const std::string path =
+          head_files.substr(line_start, line_end - line_start);
+      if (!path.empty()) {
+        review_file file;
+        file.path = path;
+        set.files.push_back(file);
+      }
+      if (line_feed == std::string::npos) {
+        break;
+      }
+      line_start = line_feed + 1;
+    }
+    // For each file: before from HEAD^, after from HEAD. Deleted files in
+    // HEAD's commit have no after content — same shape as pending.
+    for (review_file &file : set.files) {
+      try {
+        const std::string after = run_git(
+            set.repo_path, {"show", "HEAD:" + file.path});
+        file.lines = split_into_lines(after);
+      } catch (const std::exception &) {
+        // Deleted in HEAD: no after content. Try the before from HEAD^.
+        file.is_deleted = true;
+        file.lines = {};
+      }
+      try {
+        const std::string before = run_git(
+            set.repo_path, {"show", "HEAD^:" + file.path});
+        file.before_lines = split_into_lines(before);
+      } catch (const std::exception &) {
+        // Added in HEAD's commit: no before content.
+        file.is_added = true;
+        file.before_lines = {};
+      }
+    }
+  }
+
+  return set;
+}
+
+void load_review_state(review_set &set) {
+  // The sidecar store: .dview/review-state inside the repository. A simple
+  // key=value format, one line per file: "<path> <verdict-enum-int>". Load
+  // is best-effort — a missing or malformed store leaves every verdict at
+  // NONE; the save path recreates the store on exit.
+  const std::string state_path = set.repo_path + "/.dview/review-state";
+  try {
+    const std::string content = fkcpp::posix::load_file(state_path);
+    std::size_t line_start = 0;
+    while (line_start <= content.size()) {
+      const std::size_t line_feed = content.find('\n', line_start);
+      if (line_feed == std::string::npos && line_start >= content.size()) {
+        break;
+      }
+      const std::size_t line_end =
+          line_feed == std::string::npos ? content.size() : line_feed;
+      const std::string line = content.substr(line_start, line_end - line_start);
+      const std::size_t space = line.find(' ');
+      if (space != std::string::npos) {
+        const std::string path = line.substr(0, space);
+        const int verdict_int = std::stoi(line.substr(space + 1));
+        for (review_file &file : set.files) {
+          if (file.path == path && verdict_int >= 0 &&
+              verdict_int <= static_cast<int>(verdict::NEEDS_CHANGES)) {
+            file.review_verdict = static_cast<verdict>(verdict_int);
+          }
+        }
+      }
+      if (line_feed == std::string::npos) {
+        break;
+      }
+      line_start = line_feed + 1;
+    }
+  } catch (const std::exception &) {
+    // A missing or unreadable store is normal on the first run — every
+    // verdict stays NONE, and the save path writes a fresh store.
+  }
+}
+
+void save_review_state(const review_set &set) {
+  // Write .dview/review-state: one line per file with a verdict set (or
+  // every file, for symmetry). Failures log but never kill — the files are
+  // sacred, the state is best-effort.
+  const std::string store_dir = set.repo_path + "/.dview";
+  try {
+    fkcpp::posix::mkdir(store_dir, 0755);
+  } catch (const std::exception &) {
+    // The directory may already exist — make_directory throwing EEXIST is
+    // not a failure for our purposes; the open below will tell us.
+  }
+  const std::string state_path = store_dir + "/review-state";
+  std::string content;
+  for (const review_file &file : set.files) {
+    content += file.path + " " +
+               std::to_string(static_cast<int>(file.review_verdict)) + "\n";
+  }
+  try {
+    fkcpp::posix::save_file(state_path, content);
+  } catch (const std::exception &error) {
+    fkcpp::io::IoObject temp_io;  // local logging for this scope
+    temp_io.enable_logging(1);
+    temp_io.log("dview: cannot save review state: " +
+                std::string(error.what()));
+  }
+}
+
+line_diff compute_line_diff(const std::vector<std::string> &before,
+                            const std::vector<std::string> &after) {
+  // The LCS line diff: O(n*m) dynamic programming — good enough for the
+  // review use case (files are rarely thousands of lines; if they grow
+  // there, a smarter algorithm lands when fkcpp's text layer grows one).
+  // Mark each after-line as changed (not in the LCS) and collect the
+  // before-lines removed (not in the LCS) for the before view.
+  const std::size_t n = before.size();
+  const std::size_t m = after.size();
+  if (n == 0 && m == 0) {
+    return {};
+  }
+  if (n == 0) {
+    // Added file: every after-line is changed.
+    line_diff diff;
+    diff.after_changed.resize(m, true);
+    return diff;
+  }
+  if (m == 0) {
+    // Deleted file: every before-line is removed.
+    line_diff diff;
+    diff.before_removed.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      diff.before_removed[i] = static_cast<int>(i);
+    }
+    return diff;
+  }
+
+  // The DP table: lcs[i][j] = length of the LCS of before[0..i) and
+  // after[0..j). Standard textbook shape.
+  std::vector<std::vector<int>> lcs(n + 1, std::vector<int>(m + 1, 0));
+  for (std::size_t i = 1; i <= n; ++i) {
+    for (std::size_t j = 1; j <= m; ++j) {
+      if (before[i - 1] == after[j - 1]) {
+        lcs[i][j] = lcs[i - 1][j - 1] + 1;
+      } else {
+        lcs[i][j] = std::max(lcs[i - 1][j], lcs[i][j - 1]);
+      }
+    }
+  }
+
+  // Backtrack: mark each after-line as changed if it's not in the LCS.
+  line_diff diff;
+  diff.after_changed.resize(m, false);
+  diff.before_removed.resize(n, -1);
+  std::size_t i = n, j = m;
+  while (i > 0 && j > 0) {
+    if (before[i - 1] == after[j - 1]) {
+      // Matched — both in the LCS.
+      --i;
+      --j;
+    } else if (lcs[i - 1][j] >= lcs[i][j - 1]) {
+      // Before-line removed.
+      diff.before_removed[i - 1] = static_cast<int>(i - 1);
+      --i;
+    } else {
+      // After-line changed/added.
+      diff.after_changed[j - 1] = true;
+      --j;
+    }
+  }
+  // Remaining before-lines (i > 0) are all removed.
+  while (i > 0) {
+    diff.before_removed[i - 1] = static_cast<int>(i - 1);
+    --i;
+  }
+  return diff;
+}
+
+int line_number_gutter_width(const review_file &file) {
+  // The same geometry as text_viewer: digit width for the line count + one
+  // space. Zero when line numbers are disabled (v1: always on for review).
+  return static_cast<int>(std::to_string(file.lines.size()).size()) + 1;
+}
+
+std::string pad_left(int number, int width) {
+  const std::string digits = std::to_string(number);
+  const int padding = std::max(0, width - static_cast<int>(digits.size()));
+  return std::string(static_cast<std::size_t>(padding), ' ') + digits;
+}
+
+std::vector<std::string> split_into_lines(const std::string &text) {
+  if (text.empty()) {
+    return {};  // no content, no lines — not one phantom empty row
+  }
+  std::vector<std::string> lines;
+  std::size_t line_start = 0;
+  while (line_start <= text.size()) {
+    const std::size_t line_feed = text.find('\n', line_start);
+    std::size_t line_end =
+        line_feed == std::string::npos ? text.size() : line_feed;
+    std::string line = text.substr(line_start, line_end - line_start);
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    lines.push_back(line);
+    if (line_feed == std::string::npos) {
+      break;
+    }
+    line_start = line_feed + 1;
+  }
+  if (!lines.empty() && lines.back().empty() && text.back() == '\n') {
+    lines.pop_back();  // the final LF ends the last line, it adds no blank
+  }
+  return lines;
+}
+
+void bring_up_terminal(fkcpp::io::IoObject &io,
+                       fkcpp::term::Terminal &terminal) {
+  // Mouse reporting on CLICKS before initialize (TEDI parity): the title-
+  // bar buttons paint only when reporting is enabled (do_show_mouse_ui),
+  // and the click routing needs reported events to act on.
+  terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::CLICKS;
+  try {
+    terminal.initialize(io);
+  } catch (const std::exception &error) {
+    // The protocol's failure shape: post the request WITH the error —
+    // attempt_exit announces "ERROR: <what> - exiting" at fire time
+    // (the error rides the protocol's own channel), finalizes whatever
+    // initialize registered, and terminates from inside get_events.
+    // Nothing returns from here — the loop is never left from app code.
+    io.exit(EXIT_FAILURE, std::string("dview: ") + error.what());
+    for (;;) {
+      auto events = io.get_events();  // attempt_exit fires on the first pass
+      (void)events;
+    }
+  }
+  // A full-screen viewer owns the surface — the hardware cursor blinks at
+  // (0,0) otherwise (TEDI switches it off every pass; fkcpp's desired-state
+  // model needs the request once, update() emits the change).
+  terminal.hide_cursor();
+
+  // Key wiring: one visible registration of the library-exported complete
+  // handler (the canonical template's shape).
+  io.start_reading(terminal.input_fd);
+  io.register_handler(terminal.input_fd, io::read_event_type,
+                      &term::create_key_events);
+}
+
+void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set) {
+  // Split the root pane vertically (list left, main right). split_pane
+  // returns the SECOND child's handle; the root becomes an internal node.
+  const fkcpp::wm::PaneHandle root = wm.root_handle();
+  const fkcpp::wm::PaneHandle main_pane =
+      wm.split_pane(root, fkcpp::wm::split_direction::VERTICAL);
+
+  // The list window goes in the FIRST half (the root's original leaf). Get
+  // its handle to create the window there.
+  const fkcpp::wm::PaneHandle first_pane = wm.first_child_handle(root);
+  fkcpp::wm::Window &list_window = wm.create_window_in_pane(first_pane, "Files");
+
+  // The main window goes in the second half (the pane we got from split).
+  fkcpp::wm::Window &main_window = wm.create_window_in_pane(main_pane, "Main");
+
+  // Wire close notifications: a CLOSE-button press destroys the window
+  // under the app's feet; the notification nulls the observation instead
+  // of leaving a dangling pointer for the paint pass.
+  list_window.on_close = [&set] { set.list_window = nullptr; };
+  main_window.on_close = [&set] { set.main_window = nullptr; };
+
+  // Track the window pointers in the review set (the WM does not expose
+  // all_windows(); the app owns the observations).
+  set.list_window = &list_window;
+  set.main_window = &main_window;
+
+  // Resize the split: the list pane gets LIST_PANE_WIDTH cells, the main
+  // pane gets the rest. The first child (the root's original leaf, holding
+  // the list window) faces RIGHT in a vertical split; dragging its right
+  // edge positive grows it.
+  wm.resize_pane(root, fkcpp::wm::pane_edge::RIGHT, LIST_PANE_WIDTH - 40);
+
+  // The main window shows the selected file — set its extents and wire it
+  // into the review_file vector (v1: one window per run, showing one file
+  // at a time; a future increment may open multiple windows).
+  if (!set.files.empty()) {
+    review_file &first = set.files[0];
+    first.window = &main_window;
+    int longest_line = 0;
+    for (const std::string &line : first.lines) {
+      longest_line = std::max(longest_line, static_cast<int>(line.size()));
+    }
+    main_window.content_height = static_cast<int>(first.lines.size());
+    main_window.content_width = longest_line;
+  }
+
+  // The list window has no content of its own — it's a UI pane. Its
+  // content extent is the number of files (for scrolling).
+  list_window.content_height = static_cast<int>(set.files.size());
+  list_window.content_width = LIST_PANE_WIDTH - 2;  // minus scrollbar slot
+}
+
+void paint_file_list(fkcpp::term::Terminal &terminal,
+                     const fkcpp::wm::WindowManager &wm,
+                     const review_set &set, int selected_index) {
+  // Paint the file-list pane: one row per review-set entry, with verdict
+  // markers and selection highlight. The selected row gets a reverse-video
+  // background; changed files show a "+" or "D" marker on the left.
+  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
+  terminal.set_bg_color(scheme.background_colour);
+  terminal.set_fg_color(scheme.text_colour);
+  terminal.clear_text_attributes();
+
+  // Track the list window pointer from build_review_layout (the WM does not
+  // expose all_windows(); the app owns the observation).
+  fkcpp::wm::Window *list_window = set.list_window;
+  if (list_window == nullptr) {
+    return;  // closed by its button — the pane is gone
+  }
+
+  const int band_rows = list_window->viewport_height();
+  if (band_rows <= 0) {
+    return;  // minimized: the band collapsed to its title line
+  }
+  terminal.clear_region(list_window->x, list_window->y + 1,
+                        list_window->viewport_width(), band_rows);
+
+  // Draw each file's row. The selection highlight covers the full width.
+  for (int row = 0; row < band_rows && row < static_cast<int>(set.files.size());
+       ++row) {
+    const review_file &file = set.files[static_cast<std::size_t>(row)];
+    const int canvas_y = list_window->y + 1 + row;
+
+    // Selection highlight: reverse video for the selected row.
+    if (row == selected_index) {
+      terminal.set_bg_color(scheme.text_colour);
+      terminal.set_fg_color(scheme.background_colour);
+    } else {
+      terminal.set_bg_color(scheme.background_colour);
+      terminal.set_fg_color(scheme.text_colour);
+    }
+
+    // The row text: marker (if changed/deleted) + path + verdict label.
+    std::string row_text = "  " + file.path;
+    const char *label = verdict_label(file.review_verdict);
+    if (label[0] != '\0') {
+      row_text += " [" + std::string(label) + "]";
+    }
+    terminal.draw_text(list_window->x + 1, canvas_y, row_text);
+
+    // Reset colours after the row.
+    terminal.set_bg_color(scheme.background_colour);
+    terminal.set_fg_color(scheme.text_colour);
+  }
+}
+
+void paint_main_content(fkcpp::term::Terminal &terminal,
+                        const fkcpp::wm::WindowManager &wm,
+                        const review_set &set, int selected_index) {
+  // Paint the main pane: the selected file's content with changed lines
+  // marked (highlighted background). Line numbers in the gutter. Changed
+  // lines get a different background colour (v1: the scheme's text colour
+  // as a highlight — a proper diff palette arrives with the widget layer).
+  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
+  terminal.set_bg_color(scheme.background_colour);
+  terminal.set_fg_color(scheme.text_colour);
+  terminal.clear_text_attributes();
+
+  if (set.files.empty() || selected_index < 0 ||
+      selected_index >= static_cast<int>(set.files.size())) {
+    return;  // no selection or out of range — the band stays blank
+  }
+  const review_file &file = set.files[static_cast<std::size_t>(selected_index)];
+
+  // The main window is the SECOND window created (the split's second half).
+  // Track its pointer from build_review_layout (the WM does not expose
+  // all_windows(); the app owns the observation).
+  fkcpp::wm::Window *main_window = set.main_window;
+  if (main_window == nullptr) {
+    return;  // closed by its button — the pane is gone
+  }
+
+  const int band_rows = main_window->viewport_height();
+  if (band_rows <= 0) {
+    return;  // minimized: the band collapsed to its title line
+  }
+  terminal.clear_region(main_window->x, main_window->y + 1,
+                        main_window->viewport_width(), band_rows);
+
+  // Compute the diff once per paint (v1: no caching; the LCS is cheap for
+  // review-sized files). Deleted files show the before content with removed
+  // lines marked.
+  const line_diff diff = compute_line_diff(file.before_lines, file.lines);
+
+  const std::size_t column_offset =
+      static_cast<std::size_t>(main_window->first_visible_column - 1);
+  const int gutter = line_number_gutter_width(file);
+
+  for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
+    const int logical_row = main_window->first_visible_row + row_in_band;
+    if (logical_row > static_cast<int>(file.lines.size())) {
+      break;  // past the end: the clear already blanked the rest
+    }
+    const std::size_t line_index =
+        static_cast<std::size_t>(logical_row - 1);
+    const std::string &line = file.lines[line_index];
+
+    // Changed lines get a highlight background (v1: reverse video — a
+    // proper diff palette arrives with the widget layer).
+    if (diff.after_changed[line_index]) {
+      terminal.set_bg_color(scheme.text_colour);
+      terminal.set_fg_color(scheme.background_colour);
+    } else {
+      terminal.set_bg_color(scheme.background_colour);
+      terminal.set_fg_color(scheme.text_colour);
+    }
+
+    // The gutter: line number in GREY, then the space separator.
+    if (gutter > 0) {
+      terminal.set_fg_color(LINE_NUMBER_GREY);
+      terminal.draw_text(main_window->x, main_window->y + 1 + row_in_band,
+                         pad_left(logical_row, gutter - 1) + " ");
+      terminal.set_fg_color(
+          diff.after_changed[line_index] ? scheme.background_colour
+                                         : scheme.text_colour);
+    }
+
+    // The line text itself.
+    terminal.draw_text(main_window->x + gutter, main_window->y + 1 + row_in_band,
+                       line.substr(std::min(column_offset, line.size()),
+                                   static_cast<std::size_t>(
+                                       main_window->viewport_width() - gutter)));
+
+    // Reset colours after the line.
+    terminal.set_bg_color(scheme.background_colour);
+    terminal.set_fg_color(scheme.text_colour);
+  }
+}
+
+void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                     review_set &set, int &selected_index) {
+  // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
+  wm.add_menu(
+      "File",
+      {{"Quit application (ctrl-q)", [&io] { io.exit(EXIT_SUCCESS); }}});
+  wm.add_menu(
+      "Review",
+      {{"Mark seen (o)", [&set, &selected_index] {
+           if (selected_index >= 0 &&
+               selected_index < static_cast<int>(set.files.size())) {
+             set.files[static_cast<std::size_t>(selected_index)]
+                 .review_verdict = verdict::SEEN;
+             save_review_state(set);
+           }
+         }},
+       {"Mark ok (s)", [&set, &selected_index] {
+         if (selected_index >= 0 &&
+             selected_index < static_cast<int>(set.files.size())) {
+           set.files[static_cast<std::size_t>(selected_index)]
+               .review_verdict = verdict::OK;
+           save_review_state(set);
+         }
+       }},
+       {"Mark needs-changes (n)", [&set, &selected_index] {
+         if (selected_index >= 0 &&
+             selected_index < static_cast<int>(set.files.size())) {
+           set.files[static_cast<std::size_t>(selected_index)]
+               .review_verdict = verdict::NEEDS_CHANGES;
+           save_review_state(set);
+         }
+       }}});
+  wm.add_menu("Help", {{"About", [&wm] {
+                          wm.open_dialog(fkcpp::wm::Dialog{
+                              "About",
+                              {"dview 0.1", "the review application",
+                               "the fkcpp-tools project",
+                               std::vector<fkcpp::wm::dialog_push_button>{
+                                   {"Ok", '\0', nullptr}}}});
+                        }}});
+}
+
+void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                   fkcpp::wm::WindowManager &wm, review_set &set,
+                   int selected_index) {
+  // Paint the bands from the current state, then let the WM's update —
+  // the paint pass AND the diff emitter: it paints title bars, menu bar,
+  // buttons, messages and dialogs into the Canvas over the app's band
+  // paints, then returns the Terminal's escape diff of everything. One
+  // call, one write; an empty diff means nothing changed (TEDI's
+  // update_terminal shape).
+  paint_file_list(terminal, wm, set, selected_index);
+  paint_main_content(terminal, wm, set, selected_index);
+  std::string output = wm.update();
+  if (!output.empty()) {
+    io.write(output);
+  }
+}
+
+void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                    fkcpp::wm::WindowManager &wm, review_set &set,
+                    int &selected_index) {
+  for (;;) {
+    try {
+      auto events = io.get_events();  // may terminate the process from inside
+      io.handle_events(events);       // runs the read->key transform in place
+
+      for (auto &event : events) {
+        if (wm.handle_event(*event)) {
+          continue;  // WM business: dialog grab, menus, buttons, navigation
+        }
+        if (event->type != io::key_event_type) {
+          continue;
+        }
+        const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
+        if (key_event->code == term::KC::CTRL_Q) {
+          save_review_state(set);  // persist verdicts on exit
+          io.exit(EXIT_SUCCESS);   // request only: the loop keeps pumping
+        } else if (key_event->code == 'o') {
+          if (selected_index >= 0 &&
+              selected_index < static_cast<int>(set.files.size())) {
+            set.files[static_cast<std::size_t>(selected_index)]
+                .review_verdict = verdict::SEEN;
+            save_review_state(set);
+          }
+        } else if (key_event->code == 's') {
+          if (selected_index >= 0 &&
+              selected_index < static_cast<int>(set.files.size())) {
+            set.files[static_cast<std::size_t>(selected_index)]
+                .review_verdict = verdict::OK;
+            save_review_state(set);
+          }
+        } else if (key_event->code == 'n') {
+          if (selected_index >= 0 &&
+              selected_index < static_cast<int>(set.files.size())) {
+            set.files[static_cast<std::size_t>(selected_index)]
+                .review_verdict = verdict::NEEDS_CHANGES;
+            save_review_state(set);
+          }
+        } else if (key_event->code == term::KC::CURSOR_UP) {
+          if (selected_index > 0) {
+            --selected_index;
+          }
+        } else if (key_event->code == term::KC::CURSOR_DOWN) {
+          if (selected_index < static_cast<int>(set.files.size()) - 1) {
+            ++selected_index;
+          }
+        }
+      }
+
+      update_screen(io, terminal, wm, set, selected_index);
+    } catch (const std::exception &e) {
+      // Funky exit_on_error pattern: the loop is NOT left — request orderly
+      // termination with the error text and keep pumping.
+      io.exit(EXIT_FAILURE, e.what());
+    }
+  }
+}
+
+}  // namespace

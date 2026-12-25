@@ -15,9 +15,12 @@ LD_FLAGS = -L$(FKCPP_REPO)/build \
   -lfkcpp-wm -lfkcpp-term -lfkcpp-io -licuuc -licudata \
   -Wl,-rpath,$(abspath $(FKCPP_REPO)/build)
 
-all: bin/text_viewer
+all: bin/text_viewer bin/dview
 
 bin/text_viewer: src/text_viewer.cpp | bin
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LD_FLAGS)
+
+bin/dview: src/dview.cpp | bin
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LD_FLAGS)
 
 bin:
