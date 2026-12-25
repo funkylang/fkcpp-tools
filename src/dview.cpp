@@ -38,10 +38,14 @@ namespace {
 // colour sets (no scheme adaptation), and so do we.
 constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
 
-// The file-list pane's width in cells (fixed for v1; the WM's per-mille
-// shares allow user dragging later, but the layout starts here).
-// Small: the file list is a navigation aid, the main pane gets the space.
-constexpr int LIST_PANE_WIDTH = 20;
+// The file-list pane's width: computed from the terminal width.
+// A small fraction (1/4) keeps it a navigation aid while giving the main
+// pane the space. Clamped to [15, 30] so it stays usable on narrow screens
+// and doesn't dominate wide ones.
+int compute_list_pane_width(int terminal_width) {
+  int quarter = terminal_width / 4;
+  return std::clamp(quarter, 15, 30);
+}
 
 // Color theme for semantic tokens. Maps LSP token types to terminal colors.
 struct semantic_color_theme {
@@ -148,7 +152,8 @@ void bring_up_terminal(fkcpp::io::IoObject &io,
 // Build the two-pane layout: split the root vertically (list left, main
 // right), create both windows, wire close notifications. The list window
 // holds the file pane; the main window shows the selected file.
-void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set);
+void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
+                         const fkcpp::term::Terminal &terminal);
 
 // Paint the file-list pane: one row per review-set entry, with verdict
 // markers and selection highlight. The selected row is `selected_index`.
@@ -220,7 +225,7 @@ int main(int argument_count, char **arguments) {
 
   fkcpp::wm::WindowManager wm(terminal);
 
-  build_review_layout(wm, set);
+  build_review_layout(wm, set, terminal);
 
   int selected_index = 0;
   add_dview_menus(io, wm, set, selected_index);
@@ -601,7 +606,8 @@ void bring_up_terminal(fkcpp::io::IoObject &io,
                       &term::create_key_events);
 }
 
-void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set) {
+void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
+                         const fkcpp::term::Terminal &terminal) {
   // Split the root pane vertically (list left, main right). split_pane
   // returns the SECOND child's handle; the root becomes an internal node.
   const fkcpp::wm::PaneHandle root = wm.root_handle();
@@ -627,11 +633,15 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set) {
   set.list_window = &list_window;
   set.main_window = &main_window;
 
-  // Resize the split: the list pane gets LIST_PANE_WIDTH cells, the main
-  // pane gets the rest. The first child (the root's original leaf, holding
-  // the list window) faces RIGHT in a vertical split; dragging its right
-  // edge positive grows it.
-  wm.resize_pane(root, fkcpp::wm::pane_edge::RIGHT, LIST_PANE_WIDTH - 40);
+  // Compute the list pane width from the terminal width: 1/4 of the screen,
+  // clamped to [15, 30] so it stays usable on narrow screens and doesn't
+  // dominate wide ones. The WM's resize_pane takes a delta from the default
+  // 50/50 split; we compute the delta needed to reach our target width.
+  const int terminal_width = terminal.width;
+  const int list_width = compute_list_pane_width(terminal_width);
+  const int default_half = terminal_width / 2;
+  const int delta = list_width - default_half;  // negative: shrink the list
+  wm.resize_pane(root, fkcpp::wm::pane_edge::RIGHT, delta);
 
   // The main window shows the selected file — set its extents and wire it
   // into the review_file vector (v1: one window per run, showing one file
@@ -650,7 +660,7 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set) {
   // The list window has no content of its own — it's a UI pane. Its
   // content extent is the number of files (for scrolling).
   list_window.content_height = static_cast<int>(set.files.size());
-  list_window.content_width = LIST_PANE_WIDTH - 2;  // minus scrollbar slot
+  list_window.content_width = list_width - 2;  // minus scrollbar slot
 }
 
 void paint_file_list(fkcpp::term::Terminal &terminal,
