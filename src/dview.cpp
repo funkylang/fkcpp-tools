@@ -663,14 +663,17 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
 
   // Compute the list pane width from the terminal width: 1/4 of the screen,
   // clamped to [15, 30] so it stays usable on narrow screens and doesn't
-  // dominate wide ones. The WM's resize_pane takes a delta from the default
-  // 50/50 split; we compute the delta needed to reach our target width.
-  // Use terminal.width if available, otherwise fall back to 80 (common default).
+  // dominate wide ones. The split starts at an even 50/50; resize_pane
+  // moves the DIVIDER, and dividers live on LEAVES — after splitting the
+  // root it is an internal node (a resize there is a no-op), so the drag
+  // goes through the first child: in a vertical split the first child
+  // faces RIGHT, and a negative delta shrinks it toward the target. The
+  // tree stores per-mille shares, so the ratio survives terminal resizes.
   const int terminal_width = (terminal.width > 0) ? terminal.width : 80;
   const int list_width = compute_list_pane_width(terminal_width);
   const int default_half = terminal_width / 2;
   const int delta = list_width - default_half;  // negative: shrink the list
-  wm.resize_pane(root, fkcpp::wm::pane_edge::RIGHT, delta);
+  wm.resize_pane(first_pane, fkcpp::wm::pane_edge::RIGHT, delta);
 
   // The main window shows the selected file — set its extents and wire it
   // into the review_file vector (v1: one window per run, showing one file
