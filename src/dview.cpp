@@ -296,41 +296,50 @@ review_set resolve_review_set(const std::string &path_argument) {
   }
 
   // Michael's default rule: git status shows >= 1 changed file -> those
-  // changes; otherwise HEAD's most recent commit.
+  // changes; otherwise HEAD's most recent commit. dview's OWN state store
+  // (.dview/) never counts as a change — a saved verdict must not flip a
+  // clean tree into "pending changes" and block the HEAD fallback. The
+  // decision is therefore made on the PARSED file list, not on the raw
+  // status string: a status listing only .dview/ entries falls through to
+  // HEAD exactly like a clean tree.
   std::string status = run_git(set.repo_path, {"status", "--porcelain"});
-  set.pending_changes = !status.empty();
 
-  if (set.pending_changes) {
-    // Parse --porcelain: each line is "XY <path>" where XY are the staged/
-    // unstaged status codes. We care about the path and whether it's
-    // added (?), modified (M), or deleted (D).
-    std::size_t line_start = 0;
-    while (line_start <= status.size()) {
-      const std::size_t line_feed = status.find('\n', line_start);
-      if (line_feed == std::string::npos && line_start >= status.size()) {
-        break;
-      }
-      const std::size_t line_end =
-          line_feed == std::string::npos ? status.size() : line_feed;
-      const std::string line = status.substr(line_start, line_end - line_start);
-      if (line.size() >= 4) {
-        const char index_x = line[0];
-        const char index_y = line[1];
-        const std::string path = line.substr(3);
-        // Skip directories — only review files.
-        if (!path.empty() && path.back() != '/') {
-          review_file file;
-          file.path = path;
-          file.is_added = (index_x == '?' && index_y == '?');
-          file.is_deleted = (index_x == 'D' || index_y == 'D');
-          set.files.push_back(file);
-        }
-      }
-      if (line_feed == std::string::npos) {
-        break;
-      }
-      line_start = line_feed + 1;
+  // Parse --porcelain: each line is "XY <path>" where XY are the staged/
+  // unstaged status codes. We care about the path and whether it's
+  // added (?), modified (M), or deleted (D).
+  std::size_t line_start = 0;
+  while (line_start <= status.size()) {
+    const std::size_t line_feed = status.find('\n', line_start);
+    if (line_feed == std::string::npos && line_start >= status.size()) {
+      break;
     }
+    const std::size_t line_end =
+        line_feed == std::string::npos ? status.size() : line_feed;
+    const std::string line = status.substr(line_start, line_end - line_start);
+    if (line.size() >= 4) {
+      const char index_x = line[0];
+      const char index_y = line[1];
+      const std::string path = line.substr(3);
+      // Skip dview's own state and directories — only real files to
+      // review. A counted non-skipped entry sets pending_changes.
+      if (path.rfind(".dview/", 0) == 0) {
+        // dview state: never review content, never a "change".
+      } else if (!path.empty() && path.back() != '/') {
+        set.pending_changes = true;
+        review_file file;
+        file.path = path;
+        file.is_added = (index_x == '?' && index_y == '?');
+        file.is_deleted = (index_x == 'D' || index_y == 'D');
+        set.files.push_back(file);
+      }
+    }
+    if (line_feed == std::string::npos) {
+      break;
+    }
+    line_start = line_feed + 1;
+  }
+
+  if (!set.files.empty()) {
     // Load the after content from the working tree (or HEAD for deleted).
     for (review_file &file : set.files) {
       try {
@@ -365,9 +374,9 @@ review_set resolve_review_set(const std::string &path_argument) {
       }
     }
   } else {
-    // Clean tree: review HEAD's most recent commit. List the files it
-    // touched (git show --name-only HEAD), then for each, before = HEAD^,
-    // after = HEAD.
+    // No pending changes (clean tree, or status listed only .dview/ state):
+    // review HEAD's most recent commit. List the files it touched (git show
+    // --name-only HEAD), then for each, before = HEAD^, after = HEAD.
     set.base_ref = "HEAD";
     const std::string head_files = run_git(
         set.repo_path, {"show", "--name-only", "--format=", "HEAD"});
@@ -381,7 +390,9 @@ review_set resolve_review_set(const std::string &path_argument) {
           line_feed == std::string::npos ? head_files.size() : line_feed;
       const std::string path =
           head_files.substr(line_start, line_end - line_start);
-      if (!path.empty()) {
+      // dview's own state is never review content — same rule as the
+      // pending path, even if it was committed by accident.
+      if (!path.empty() && path.rfind(".dview/", 0) != 0) {
         review_file file;
         file.path = path;
         set.files.push_back(file);
