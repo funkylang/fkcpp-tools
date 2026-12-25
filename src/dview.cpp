@@ -149,6 +149,11 @@ std::vector<std::string> split_into_lines(const std::string &text);
 void bring_up_terminal(fkcpp::io::IoObject &io,
                        fkcpp::term::Terminal &terminal);
 
+// Resolve the review set BEFORE the WM comes up — a bad path or git
+// failure reports through the message line + log and exits cleanly.
+review_set resolve_review_set_or_fail(const std::string &path_argument,
+                                      fkcpp::io::IoObject &io);
+
 // Build the two-pane layout: split the root vertically (list left, main
 // right), create both windows, wire close notifications. The list window
 // holds the file pane; the main window shows the selected file.
@@ -208,7 +213,7 @@ int main(int argument_count, char **arguments) {
   std::string path_argument = (argument_count == 2) ? arguments[1] : ".";
   review_set set;
   try {
-    set = resolve_review_set(path_argument);
+    set = resolve_review_set_or_fail(path_argument, io);
   } catch (const std::exception &error) {
     io.log(std::string("dview: ") + error.what());
     std::cerr << "dview: " << error.what() << "\n";
@@ -268,6 +273,19 @@ std::string run_git(const std::string &repository,
   return output;
 }
 
+review_set resolve_review_set_or_fail(const std::string &path_argument,
+                                      fkcpp::io::IoObject &io) {
+  // Wrap resolve_review_set with io-logged failure reporting. The raw
+  // resolver throws on git failures; this variant logs and rethrows so
+  // main can exit cleanly.
+  try {
+    return resolve_review_set(path_argument);
+  } catch (const std::exception &error) {
+    io.log(std::string("dview: review set resolution failed: ") + error.what());
+    throw;  // let main handle the exit
+  }
+}
+
 review_set resolve_review_set(const std::string &path_argument) {
   review_set set;
   // Resolve the repo root (git -C <path> rev-parse --show-toplevel throws
@@ -300,14 +318,13 @@ review_set resolve_review_set(const std::string &path_argument) {
         const char index_y = line[1];
         const std::string path = line.substr(3);
         // Skip directories — only review files.
-        if (path.back() == '/') {
-          continue;
+        if (!path.empty() && path.back() != '/') {
+          review_file file;
+          file.path = path;
+          file.is_added = (index_x == '?' && index_y == '?');
+          file.is_deleted = (index_x == 'D' || index_y == 'D');
+          set.files.push_back(file);
         }
-        review_file file;
-        file.path = path;
-        file.is_added = (index_x == '?' && index_y == '?');
-        file.is_deleted = (index_x == 'D' || index_y == 'D');
-        set.files.push_back(file);
       }
       if (line_feed == std::string::npos) {
         break;
