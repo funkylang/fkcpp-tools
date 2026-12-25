@@ -59,6 +59,22 @@ struct semantic_color_theme {
   uint32_t default_text = 0x000000;  // black
 };
 
+// Diff line colors: removed lines get a red background, added/changed
+// lines green. Pale tints for the light scheme (black text stays readable),
+// muted darks for dark/blue (light text stays readable) — the WM scheme
+// carries only text/background, so the diff palette is app-owned.
+struct diff_colors {
+  uint32_t removed_bg;
+  uint32_t added_bg;
+};
+
+diff_colors diff_colors_for(const fkcpp::wm::colour_scheme &scheme) {
+  if (scheme.name == "light") {
+    return {0xFFC0C0, 0xC0FFC0};
+  }
+  return {0x5F1010, 0x105F10};
+}
+
 // Per-file review verdicts — the state the sidecar store persists. The
 // cycle is none -> seen -> ok -> needs-changes -> none (keys o/s/n).
 enum class verdict { NONE, SEEN, OK, NEEDS_CHANGES };
@@ -80,9 +96,8 @@ const char *verdict_label(verdict value) {
 // One file of the review set. `lines` is the AFTER content (working tree
 // for pending changes, HEAD's commit for a committed change set);
 // `before_lines` is empty for added files and filled for modified ones —
-// the LCS diff runs against it at paint time. The verdict is the review
-// state; `changed_lines` marks the after-lines that differ (1-based row
-// numbers, -1 for removed lines shown in the before view).
+// the LCS diff interleaves them into display rows at paint time. The
+// verdict is the review state.
 struct review_file {
   std::string path;              // repo-relative, as git reports it
   std::vector<std::string> lines;      // after content
@@ -126,16 +141,20 @@ review_set resolve_review_set(const std::string &path_argument);
 void load_review_state(review_set &set);
 void save_review_state(const review_set &set);
 
-// The LCS line diff: for each after-line index (0-based), whether it is
-// changed/added relative to the before content. Deleted lines are marked
-// in a parallel structure for the before view (v1: shown as removed).
-struct line_diff {
-  std::vector<bool> after_changed;  // true = differs from before (or added)
-  std::vector<int> before_removed;  // 0-based before-line indices removed
+// One row of the interleaved diff display: ' ' context, '-' removed
+// (before content), '+' added/changed (after content). after_number is
+// the 1-based line number in the AFTER file for context/added rows,
+// 0 for removed rows (they have no position in the after file).
+struct diff_row {
+  char kind;
+  std::string text;
+  int after_number = 0;
 };
 
-line_diff compute_line_diff(const std::vector<std::string> &before,
-                            const std::vector<std::string> &after);
+// The aligned display sequence (context/removed/added interleaved),
+// built from an LCS walk. This is what the main pane paints.
+std::vector<diff_row> compute_display_rows(const std::vector<std::string> &before,
+                                           const std::vector<std::string> &after);
 
 int line_number_gutter_width(const review_file &file);
 
@@ -166,9 +185,10 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
                      const fkcpp::wm::WindowManager &wm,
                      const review_set &set, int selected_index);
 
-// Paint the main pane: the selected file's content with changed lines
-// marked (highlighted background). Line numbers in the gutter when
-// enabled for this file. Semantic tokens from LSP are applied as colors.
+// Paint the main pane: the selected file's diff — context lines plain,
+// removed lines on red, added/changed lines on green (the interleaved
+// display rows). After-file line numbers in the gutter; LSP semantic
+// tokens applied as foreground colors where available.
 void paint_main_content(fkcpp::term::Terminal &terminal,
                         const fkcpp::wm::WindowManager &wm,
                         review_set &set, int selected_index);
@@ -495,32 +515,20 @@ void save_review_state(const review_set &set) {
   }
 }
 
-line_diff compute_line_diff(const std::vector<std::string> &before,
-                            const std::vector<std::string> &after) {
-  // The LCS line diff: O(n*m) dynamic programming — good enough for the
-  // review use case (files are rarely thousands of lines; if they grow
-  // there, a smarter algorithm lands when fkcpp's text layer grows one).
-  // Mark each after-line as changed (not in the LCS) and collect the
-  // before-lines removed (not in the LCS) for the before view.
+std::vector<diff_row> compute_display_rows(
+    const std::vector<std::string> &before,
+    const std::vector<std::string> &after) {
+  // The aligned display sequence from the same LCS walk: context rows
+  // (matched lines), '-' rows (removed before content), '+' rows
+  // (added/changed after content). Backtracking emits in reverse display
+  // order; ties prefer the INS side so that after the reversal a replace
+  // block reads '-' lines first, then '+' lines (the patch convention).
   const std::size_t n = before.size();
   const std::size_t m = after.size();
+
+  std::vector<diff_row> rows;
   if (n == 0 && m == 0) {
-    return {};
-  }
-  if (n == 0) {
-    // Added file: every after-line is changed.
-    line_diff diff;
-    diff.after_changed.resize(m, true);
-    return diff;
-  }
-  if (m == 0) {
-    // Deleted file: every before-line is removed.
-    line_diff diff;
-    diff.before_removed.resize(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      diff.before_removed[i] = static_cast<int>(i);
-    }
-    return diff;
+    return rows;
   }
 
   // The DP table: lcs[i][j] = length of the LCS of before[0..i) and
@@ -536,32 +544,26 @@ line_diff compute_line_diff(const std::vector<std::string> &before,
     }
   }
 
-  // Backtrack: mark each after-line as changed if it's not in the LCS.
-  line_diff diff;
-  diff.after_changed.resize(m, false);
-  diff.before_removed.resize(n, -1);
   std::size_t i = n, j = m;
-  while (i > 0 && j > 0) {
-    if (before[i - 1] == after[j - 1]) {
-      // Matched — both in the LCS.
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && before[i - 1] == after[j - 1]) {
+      // Matched context line.
+      rows.push_back(diff_row{' ', before[i - 1], static_cast<int>(j)});
       --i;
       --j;
-    } else if (lcs[i - 1][j] >= lcs[i][j - 1]) {
-      // Before-line removed.
-      diff.before_removed[i - 1] = static_cast<int>(i - 1);
-      --i;
+    } else if (j > 0 && (i == 0 || lcs[i][j - 1] >= lcs[i - 1][j])) {
+      // Added/changed line (tie prefers ins, so dels precede ins after
+      // the reversal below).
+      rows.push_back(diff_row{'+', after[j - 1], static_cast<int>(j)});
+      --j;
     } else {
-      // After-line changed/added.
-      diff.after_changed[j - 1] = true;
-      --j;
+      // Removed line.
+      rows.push_back(diff_row{'-', before[i - 1], 0});
+      --i;
     }
   }
-  // Remaining before-lines (i > 0) are all removed.
-  while (i > 0) {
-    diff.before_removed[i - 1] = static_cast<int>(i - 1);
-    --i;
-  }
-  return diff;
+  std::reverse(rows.begin(), rows.end());
+  return rows;
 }
 
 int line_number_gutter_width(const review_file &file) {
@@ -752,11 +754,11 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
 void paint_main_content(fkcpp::term::Terminal &terminal,
                         const fkcpp::wm::WindowManager &wm,
                         review_set &set, int selected_index) {
-  // Paint the main pane: the selected file's content with changed lines
-  // marked (highlighted background). Line numbers in the gutter. Changed
-  // lines get a different background colour (v1: the scheme's text colour
-  // as a highlight — a proper diff palette arrives with the widget layer).
-  // Semantic tokens from LSP are applied as foreground colors.
+  // Paint the main pane: the selected file's interleaved diff display —
+  // removed lines on red, added/changed lines on green, context plain.
+  // The tints adapt to the scheme (pale for light, muted darks otherwise);
+  // the foreground stays the scheme's text colour so it reads on all of
+  // them. Semantic tokens from LSP ride as foreground colors.
   const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
   terminal.set_bg_color(scheme.background_colour);
   terminal.set_fg_color(scheme.text_colour);
@@ -783,10 +785,12 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
   terminal.clear_region(main_window->x, main_window->y + 1,
                         main_window->viewport_width(), band_rows);
 
-  // Compute the diff once per paint (v1: no caching; the LCS is cheap for
-  // review-sized files). Deleted files show the before content with removed
-  // lines marked.
-  const line_diff diff = compute_line_diff(file.before_lines, file.lines);
+  // The aligned display sequence: context / removed ('-') / added ('+')
+  // rows interleaved — removed lines are shown inline now (the red/green
+  // diff scheme). Computed per paint (v1: no caching; the LCS is cheap for
+  // review-sized files). Deleted files naturally render as all-'-' rows.
+  const std::vector<diff_row> rows =
+      compute_display_rows(file.before_lines, file.lines);
 
   // Request semantic tokens for this file if not cached.
   std::vector<fkcpp::lsp::SemanticToken> *tokens_ptr = nullptr;
@@ -814,93 +818,118 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
   tokens_ptr = &cache_it->second;
 
   const semantic_color_theme theme;
+  const diff_colors colors = diff_colors_for(scheme);
   const int gutter = line_number_gutter_width(file);
 
-  for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
-    const int logical_row = main_window->first_visible_row + row_in_band;
-    if (logical_row > static_cast<int>(file.lines.size())) {
+  // The band's logical rows are now DISPLAY rows: refresh the owner-data
+  // extents so the scroll bounds match what is painted, and clamp a stale
+  // offset carried over from a previously selected (longer) file.
+  int longest_row = 0;
+  for (const diff_row &row : rows) {
+    longest_row = std::max(longest_row, static_cast<int>(row.text.size()));
+  }
+  main_window->content_height = static_cast<int>(rows.size());
+  main_window->content_width = longest_row;
+  const int max_first_row =
+      std::max(1, static_cast<int>(rows.size()) - band_rows + 1);
+  if (main_window->first_visible_row > max_first_row) {
+    main_window->first_visible_row = max_first_row;
+  }
+
+  // Horizontal scroll offset: constant across the band's rows (the
+  // text_viewer pattern), applied per row in the draw walk below.
+  const std::size_t column_offset =
+      static_cast<std::size_t>(main_window->first_visible_column - 1);
+  const int width = main_window->viewport_width() - gutter;
+
+  for (int row_in_band = 0; row_in_band < band_rows &&
+                          row_in_band < static_cast<int>(rows.size());
+       ++row_in_band) {
+    const int display_row = main_window->first_visible_row + row_in_band - 1;
+    if (display_row >= static_cast<int>(rows.size())) {
       break;  // past the end: the clear already blanked the rest
     }
-    const std::size_t line_index =
-        static_cast<std::size_t>(logical_row - 1);
-    const std::string &line = file.lines[line_index];
+    const diff_row &row = rows[static_cast<std::size_t>(display_row)];
 
-    // Changed lines get a highlight background (v1: reverse video — a
-    // proper diff palette arrives with the widget layer).
-    if (diff.after_changed[line_index]) {
-      terminal.set_bg_color(scheme.text_colour);
-      terminal.set_fg_color(scheme.background_colour);
+    // Row background by kind: red for removed, green for added/changed,
+    // scheme background for context. Foreground stays the scheme's text
+    // colour — readable on all three tints in both scheme families.
+    if (row.kind == '-') {
+      terminal.set_bg_color(colors.removed_bg);
+    } else if (row.kind == '+') {
+      terminal.set_bg_color(colors.added_bg);
     } else {
       terminal.set_bg_color(scheme.background_colour);
-      terminal.set_fg_color(scheme.text_colour);
     }
+    terminal.set_fg_color(scheme.text_colour);
 
-    // The gutter: line number in GREY, then the space separator.
+    // The gutter: the AFTER line number for context/added rows, blank for
+    // removed rows (they have no position in the after file). TEDI's GREY
+    // number + space separator.
     if (gutter > 0) {
       terminal.set_fg_color(LINE_NUMBER_GREY);
+      const std::string number =
+          row.after_number > 0
+              ? pad_left(row.after_number, gutter - 1) + " "
+              : std::string(static_cast<std::size_t>(gutter), ' ');
       terminal.draw_text(main_window->x, main_window->y + 1 + row_in_band,
-                         pad_left(logical_row, gutter - 1) + " ");
-      terminal.set_fg_color(
-          diff.after_changed[line_index] ? scheme.background_colour
-                                         : scheme.text_colour);
+                         number);
     }
 
-    // The line text itself — apply semantic token colors if available.
-    int col = 0;
-    const std::size_t max_width = main_window->viewport_width() - gutter;
-    for (const fkcpp::lsp::SemanticToken& token : *tokens_ptr) {
-      if (token.line != static_cast<int>(line_index)) continue;
-
-      // Draw text before this token in default color.
-      if (token.start_char > col && static_cast<std::size_t>(col) < line.size()) {
-        std::size_t start = std::min(static_cast<std::size_t>(col), line.size());
-        std::size_t len = std::min(static_cast<std::size_t>(token.start_char - col),
-                                   line.size() - start);
-        terminal.draw_text(main_window->x + gutter + col,
-                          main_window->y + 1 + row_in_band,
-                          line.substr(start, len));
-        col += static_cast<int>(len);
+    // The row text: default colour, switched to LSP token colours where
+    // tokens overlap (removed rows carry no after-side tokens). Tokens
+    // arrive in order; the walk starts at the horizontal offset and stops
+    // at the viewport width.
+    const int token_line = (row.kind == '-') ? -1 : row.after_number - 1;
+    std::size_t pos = column_offset;  // absolute column at the draw head
+    int drawn = 0;                    // cells drawn from the offset
+    while (drawn < width && pos < row.text.size()) {
+      const fkcpp::lsp::SemanticToken *hit = nullptr;
+      if (token_line >= 0) {
+        for (const fkcpp::lsp::SemanticToken &token : *tokens_ptr) {
+          if (token.line == token_line &&
+              token.start_char + token.length > static_cast<int>(pos)) {
+            hit = &token;
+            break;  // tokens are ordered — the first overlap wins
+          }
+        }
       }
-
-      // Draw the token in its semantic color.
-      uint32_t token_color = theme.default_text;
-      switch (token.token_type) {
-        case 0: token_color = theme.comment; break;   // comment
-        case 1: token_color = theme.string; break;    // string
-        case 2: token_color = theme.keyword; break;   // keyword
-        case 3: token_color = theme.number; break;    // number
-        case 4: token_color = theme.type; break;      // type
-        case 5: token_color = theme.function; break;  // function
-        case 6: token_color = theme.variable; break;  // variable
-        // ... other types use default
+      int segment = width - drawn;
+      uint32_t fg = scheme.text_colour;
+      if (hit != nullptr && hit->start_char > static_cast<int>(pos)) {
+        // Default-coloured gap before the token.
+        segment = std::min(segment, hit->start_char - static_cast<int>(pos));
+      } else if (hit != nullptr) {
+        // At/inside the token: its colour up to the token's end.
+        segment = std::min(
+            segment,
+            hit->start_char + hit->length - static_cast<int>(pos));
+        switch (hit->token_type) {
+          case 0: fg = theme.comment; break;   // comment
+          case 1: fg = theme.string; break;    // string
+          case 2: fg = theme.keyword; break;   // keyword
+          case 3: fg = theme.number; break;    // number
+          case 4: fg = theme.type; break;      // type
+          case 5: fg = theme.function; break;  // function
+          case 6: fg = theme.variable; break;  // variable
+          default: fg = scheme.text_colour; break;
+        }
       }
-      terminal.set_fg_color(token_color);
-
-      if (static_cast<std::size_t>(col) < line.size()) {
-        std::size_t len = std::min(static_cast<std::size_t>(token.length),
-                                   line.size() - static_cast<std::size_t>(col));
-        terminal.draw_text(main_window->x + gutter + col,
-                          main_window->y + 1 + row_in_band,
-                          line.substr(col, len));
-        col += static_cast<int>(len);
+      segment = std::min(
+          segment, static_cast<int>(row.text.size() - pos));
+      if (segment <= 0) {
+        break;  // no progress — stop (defensive against odd token data)
       }
-
-      // Reset to default color after token.
-      terminal.set_fg_color(
-          diff.after_changed[line_index] ? scheme.background_colour
-                                         : scheme.text_colour);
+      terminal.set_fg_color(fg);
+      terminal.draw_text(main_window->x + gutter + drawn,
+                         main_window->y + 1 + row_in_band,
+                         row.text.substr(
+                             pos, static_cast<std::size_t>(segment)));
+      drawn += segment;
+      pos += static_cast<std::size_t>(segment);
     }
 
-    // Draw remaining text after last token.
-    if (col >= 0 && static_cast<std::size_t>(col) < line.size() &&
-        col < static_cast<int>(max_width)) {
-      std::size_t start = std::min(static_cast<std::size_t>(col), line.size());
-      terminal.draw_text(main_window->x + gutter + col,
-                        main_window->y + 1 + row_in_band,
-                        line.substr(start, max_width - col));
-    }
-
-    // Reset colours after the line.
+    // Reset colours after the row.
     terminal.set_bg_color(scheme.background_colour);
     terminal.set_fg_color(scheme.text_colour);
   }
