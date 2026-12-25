@@ -115,6 +115,13 @@ int main(int argument_count, char **arguments) {
   }
 
   fkcpp::io::IoObject io;
+  // Log levels are application-specific (settled 2026-12-25): the viewer
+  // owns their meanings — today 1 = load/reload failure reports (the only
+  // messages), and logging is silent until a level is enabled, so the
+  // opt-in comes first (before bring-up: an initialize failure must still
+  // announce).
+  io.enable_logging(1);
+
   fkcpp::term::Terminal terminal;
   bring_up_terminal(io, terminal);
 
