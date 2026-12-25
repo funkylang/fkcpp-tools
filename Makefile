@@ -23,10 +23,21 @@ bin/text_viewer: src/text_viewer.cpp | bin
 bin/dview: src/dview.cpp | bin
 	$(CXX) $(CXXFLAGS) -o $@ $< -L../../fkcpp/repo/build -lfkcpp-lsp $(LD_FLAGS)
 
+install: all
+	install -d $(DESTDIR)/usr/local/bin
+	install -m 755 bin/dview $(DESTDIR)/usr/local/bin/dview
+	install -m 755 bin/text_viewer $(DESTDIR)/usr/local/bin/text_viewer
+	@echo "Installed dview and text_viewer to $(DESTDIR)/usr/local/bin"
+
+uninstall:
+	rm -f $(DESTDIR)/usr/local/bin/dview
+	rm -f $(DESTDIR)/usr/local/bin/text_viewer
+	@echo "Uninstalled dview and text_viewer from $(DESTDIR)/usr/local/bin"
+
 bin:
 	mkdir -p bin
 
 clean:
 	rm -r bin
 
-.PHONY: all clean
+.PHONY: all install uninstall clean
