@@ -21,7 +21,7 @@ bin/text_viewer: src/text_viewer.cpp | bin
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LD_FLAGS)
 
 bin/dview: src/dview.cpp | bin
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LD_FLAGS)
+	$(CXX) $(CXXFLAGS) -o $@ $< -L../../fkcpp/repo/build -lfkcpp-lsp $(LD_FLAGS)
 
 bin:
 	mkdir -p bin

@@ -14,12 +14,15 @@
 #include <fkcpp/file_operations.hpp>
 #include <fkcpp/io_object.hpp>
 #include <fkcpp/key_scan.hpp>
+#include <fkcpp/lsp/client.hpp>
 #include <fkcpp/terminal.hpp>
 #include <fkcpp/wm/window_manager.hpp>
 
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,6 +41,18 @@ constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
 // The file-list pane's width in cells (fixed for v1; the WM's per-mille
 // shares allow user dragging later, but the layout starts here).
 constexpr int LIST_PANE_WIDTH = 30;
+
+// Color theme for semantic tokens. Maps LSP token types to terminal colors.
+struct semantic_color_theme {
+  uint32_t keyword = 0x0000FF;       // blue
+  uint32_t string = 0x00AA00;        // green
+  uint32_t comment = 0x808080;       // grey
+  uint32_t number = 0xFF8000;        // orange
+  uint32_t type = 0x800080;          // purple
+  uint32_t function = 0x008080;      // teal
+  uint32_t variable = 0x000000;      // black (default)
+  uint32_t default_text = 0x000000;  // black
+};
 
 // Per-file review verdicts — the state the sidecar store persists. The
 // cycle is none -> seen -> ok -> needs-changes -> none (keys o/s/n).
@@ -82,6 +97,8 @@ struct review_set {
   std::vector<review_file> files;
   fkcpp::wm::Window *list_window = nullptr;  // WM observation, may be nulled
   fkcpp::wm::Window *main_window = nullptr;  // WM observation, may be nulled
+  std::unique_ptr<fkcpp::lsp::Client> lsp_client;  // LSP client for semantic tokens
+  std::map<std::string, std::vector<fkcpp::lsp::SemanticToken>> token_cache;  // file path -> tokens
 };
 
 // ---------------------------------------------------------------------------
@@ -140,10 +157,10 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
 
 // Paint the main pane: the selected file's content with changed lines
 // marked (highlighted background). Line numbers in the gutter when
-// enabled for this file.
+// enabled for this file. Semantic tokens from LSP are applied as colors.
 void paint_main_content(fkcpp::term::Terminal &terminal,
                         const fkcpp::wm::WindowManager &wm,
-                        const review_set &set, int selected_index);
+                        review_set &set, int selected_index);
 
 // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
@@ -691,11 +708,12 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
 
 void paint_main_content(fkcpp::term::Terminal &terminal,
                         const fkcpp::wm::WindowManager &wm,
-                        const review_set &set, int selected_index) {
+                        review_set &set, int selected_index) {
   // Paint the main pane: the selected file's content with changed lines
   // marked (highlighted background). Line numbers in the gutter. Changed
   // lines get a different background colour (v1: the scheme's text colour
   // as a highlight — a proper diff palette arrives with the widget layer).
+  // Semantic tokens from LSP are applied as foreground colors.
   const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
   terminal.set_bg_color(scheme.background_colour);
   terminal.set_fg_color(scheme.text_colour);
@@ -727,8 +745,32 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
   // lines marked.
   const line_diff diff = compute_line_diff(file.before_lines, file.lines);
 
-  const std::size_t column_offset =
-      static_cast<std::size_t>(main_window->first_visible_column - 1);
+  // Request semantic tokens for this file if not cached.
+  std::vector<fkcpp::lsp::SemanticToken> *tokens_ptr = nullptr;
+  auto cache_it = set.token_cache.find(file.path);
+  if (cache_it == set.token_cache.end()) {
+    // Not cached — request from LSP.
+    if (!set.lsp_client) {
+      set.lsp_client = std::make_unique<fkcpp::lsp::Client>();
+    }
+    std::string language = fkcpp::lsp::detect_language(file.path);
+    std::string full_path = set.repo_path + "/" + file.path;
+    std::string content;
+    for (const auto& line : file.lines) {
+      content += line + "\n";
+    }
+    try {
+      std::vector<fkcpp::lsp::SemanticToken> tokens =
+          set.lsp_client->request_semantic_tokens(language, full_path, content);
+      cache_it = set.token_cache.emplace(file.path, std::move(tokens)).first;
+    } catch (const std::exception&) {
+      // LSP failed — cache empty tokens, continue without highlighting.
+      cache_it = set.token_cache.emplace(file.path, std::vector<fkcpp::lsp::SemanticToken>{}).first;
+    }
+  }
+  tokens_ptr = &cache_it->second;
+
+  const semantic_color_theme theme;
   const int gutter = line_number_gutter_width(file);
 
   for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
@@ -760,11 +802,60 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
                                          : scheme.text_colour);
     }
 
-    // The line text itself.
-    terminal.draw_text(main_window->x + gutter, main_window->y + 1 + row_in_band,
-                       line.substr(std::min(column_offset, line.size()),
-                                   static_cast<std::size_t>(
-                                       main_window->viewport_width() - gutter)));
+    // The line text itself — apply semantic token colors if available.
+    int col = 0;
+    const std::size_t max_width = main_window->viewport_width() - gutter;
+    for (const fkcpp::lsp::SemanticToken& token : *tokens_ptr) {
+      if (token.line != static_cast<int>(line_index)) continue;
+
+      // Draw text before this token in default color.
+      if (token.start_char > col && static_cast<std::size_t>(col) < line.size()) {
+        std::size_t start = std::min(static_cast<std::size_t>(col), line.size());
+        std::size_t len = std::min(static_cast<std::size_t>(token.start_char - col),
+                                   line.size() - start);
+        terminal.draw_text(main_window->x + gutter + col,
+                          main_window->y + 1 + row_in_band,
+                          line.substr(start, len));
+        col += static_cast<int>(len);
+      }
+
+      // Draw the token in its semantic color.
+      uint32_t token_color = theme.default_text;
+      switch (token.token_type) {
+        case 0: token_color = theme.comment; break;   // comment
+        case 1: token_color = theme.string; break;    // string
+        case 2: token_color = theme.keyword; break;   // keyword
+        case 3: token_color = theme.number; break;    // number
+        case 4: token_color = theme.type; break;      // type
+        case 5: token_color = theme.function; break;  // function
+        case 6: token_color = theme.variable; break;  // variable
+        // ... other types use default
+      }
+      terminal.set_fg_color(token_color);
+
+      if (static_cast<std::size_t>(col) < line.size()) {
+        std::size_t len = std::min(static_cast<std::size_t>(token.length),
+                                   line.size() - static_cast<std::size_t>(col));
+        terminal.draw_text(main_window->x + gutter + col,
+                          main_window->y + 1 + row_in_band,
+                          line.substr(col, len));
+        col += static_cast<int>(len);
+      }
+
+      // Reset to default color after token.
+      terminal.set_fg_color(
+          diff.after_changed[line_index] ? scheme.background_colour
+                                         : scheme.text_colour);
+    }
+
+    // Draw remaining text after last token.
+    if (col >= 0 && static_cast<std::size_t>(col) < line.size() &&
+        col < static_cast<int>(max_width)) {
+      std::size_t start = std::min(static_cast<std::size_t>(col), line.size());
+      terminal.draw_text(main_window->x + gutter + col,
+                        main_window->y + 1 + row_in_band,
+                        line.substr(start, max_width - col));
+    }
 
     // Reset colours after the line.
     terminal.set_bg_color(scheme.background_colour);
