@@ -6,10 +6,14 @@
 // CLICKS — the title-bar buttons and click routing need it), key wiring
 // through the library-exported create_key_events handler, one window per
 // file argument titled with its path, cursor-less windows so the WM's
-// navigation keys SCROLL the band, a File>Quit / Help>About menu bar, load
-// errors as message-line reports (TEDI's show_error_message shape), and
-// the content painted into each window's band from the current colour
-// scheme every pass. Ctrl-Q requests exit; the loop is never left.
+// navigation keys SCROLL the band, a File>Reread / File>Quit / View>Line
+// numbers / Help>About menu bar, load errors as message-line reports (TEDI's
+// show_error_message shape), and the content painted into each window's
+// band from the current colour scheme every pass. Ctrl-Q requests exit; the
+// loop is never left.
+//
+// Layout: declarations first, main in the middle, all function definitions
+// after it — read main for the whole story, drop down for the details.
 //
 // Usage: text_viewer FILE...
 
@@ -48,6 +52,87 @@ struct viewed_file {
   bool show_line_numbers = false;
   fkcpp::wm::Window *window = nullptr;
 };
+
+// ---------------------------------------------------------------------------
+// Declarations — every function main (and the definitions below) use.
+// ---------------------------------------------------------------------------
+
+int line_number_gutter_width(const viewed_file &file);
+
+std::string pad_left(int number, int width);
+
+std::vector<std::string> split_into_lines(const std::string &text);
+
+void paint_all_bands(fkcpp::term::Terminal &terminal,
+                     const fkcpp::wm::WindowManager &wm,
+                     const std::vector<viewed_file> &files);
+
+// Terminal bring-up: mouse reporting mode, initialize (the protocol's
+// failure shape — on error this posts the exit request and pumps until
+// attempt_exit terminates; it NEVER returns), cursor hidden, keys wired.
+void bring_up_terminal(fkcpp::io::IoObject &io,
+                       fkcpp::term::Terminal &terminal);
+
+// One window per file argument: load (failures report through the message
+// line and leave an empty window), create, wire the close notification,
+// set the owner-data extents. `files` is filled in place — the on_close
+// captures reference its elements, so it must never reallocate after.
+void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                       std::vector<viewed_file> &files, int argument_count,
+                       char **arguments);
+
+// TEDI's toggle_line_numbers: flips the FOCUSED file's per-file flag.
+void toggle_line_numbers(fkcpp::wm::WindowManager &wm,
+                         std::vector<viewed_file> &files);
+
+// TEDI's $reload: re-reads the FOCUSED file from disk, refreshes the
+// extents, clamps the scroll; a failed re-read keeps the old content.
+void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                         std::vector<viewed_file> &files);
+
+// The menu bar in TEDI's order — File, View, Help.
+void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                      std::vector<viewed_file> &files);
+
+// Paint + emit one pass: the app's band paints, then the WM's update (the
+// paint pass AND the diff emitter) writes its escape diff through io.
+void flush_pass(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                fkcpp::wm::WindowManager &wm,
+                const std::vector<viewed_file> &files);
+
+// The event loop: get_events → WM routing → app keys (ctrl-q, F6, ctrl-r)
+// → repaint. Never left; errors request termination and keep pumping.
+void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                    fkcpp::wm::WindowManager &wm,
+                    std::vector<viewed_file> &files);
+
+}  // namespace
+
+int main(int argument_count, char **arguments) {
+  if (argument_count < 2) {
+    std::cerr << "usage: text_viewer FILE...\n";
+    return EXIT_FAILURE;
+  }
+
+  fkcpp::io::IoObject io;
+  fkcpp::term::Terminal terminal;
+  bring_up_terminal(io, terminal);
+
+  fkcpp::wm::WindowManager wm(terminal);
+
+  std::vector<viewed_file> files;
+  load_viewed_files(io, wm, files, argument_count, arguments);
+  add_viewer_menus(io, wm, files);
+
+  flush_pass(io, terminal, wm, files);
+  run_event_loop(io, terminal, wm, files);
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Definitions — after their use in main, per the house layout.
+// ---------------------------------------------------------------------------
 
 // TEDI's gutter geometry (get_decoration_width + add_line_number): the
 // line count's digit width for the right-aligned number, plus one space
@@ -151,20 +236,11 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
   }
 }
 
-}  // namespace
-
-int main(int argument_count, char **arguments) {
-  if (argument_count < 2) {
-    std::cerr << "usage: text_viewer FILE...\n";
-    return EXIT_FAILURE;
-  }
-
-  fkcpp::io::IoObject io;
-
+void bring_up_terminal(fkcpp::io::IoObject &io,
+                       fkcpp::term::Terminal &terminal) {
   // Mouse reporting on CLICKS before initialize (TEDI parity): the title-
   // bar buttons paint only when reporting is enabled (do_show_mouse_ui),
   // and the click routing needs reported events to act on.
-  fkcpp::term::Terminal terminal;
   terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::CLICKS;
   try {
     terminal.initialize(io);
@@ -173,8 +249,7 @@ int main(int argument_count, char **arguments) {
     // attempt_exit announces "ERROR: <what> - exiting" at fire time
     // (the error rides the protocol's own channel), finalizes whatever
     // initialize registered, and terminates from inside get_events.
-    // Nothing returns from main here — the loop is never left from
-    // application code.
+    // Nothing returns from here — the loop is never left from app code.
     io.exit(EXIT_FAILURE, std::string("text_viewer: ") + error.what());
     for (;;) {
       auto events = io.get_events();  // attempt_exit fires on the first pass
@@ -191,15 +266,13 @@ int main(int argument_count, char **arguments) {
   io.start_reading(terminal.input_fd);
   io.register_handler(terminal.input_fd, io::read_event_type,
                       &term::create_key_events);
+}
 
-  fkcpp::wm::WindowManager wm(terminal);
-
-  // One window per file argument; load failures report through the message
-  // line and leave an empty window (TEDI's show_error_message + empty-page
-  // shape). Cursor-less windows: navigation SCROLLS the band.
-  std::vector<viewed_file> files;
-  // Reserve first: the on_close lambdas below capture references to the
-  // vector's elements, and a reallocation would dangle them.
+void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                       std::vector<viewed_file> &files, int argument_count,
+                       char **arguments) {
+  // Reserve first: the on_close captures below reference the vector's
+  // elements, and a reallocation would dangle them.
   files.reserve(static_cast<std::size_t>(argument_count - 1));
   for (int i = 1; i < argument_count; ++i) {
     files.push_back(viewed_file{});
@@ -221,91 +294,100 @@ int main(int argument_count, char **arguments) {
     for (const std::string &line : file.lines) {
       longest_line = std::max(longest_line, static_cast<int>(line.size()));
     }
+    // The extents are owner data (the WM never assigns them): they let the
+    // move operations scroll the band — vertical via first_visible_row,
+    // horizontal via first_visible_column (the painter honours both).
+    // Byte-measured like fkcpp's other v1 text geometry: non-ASCII lines
+    // over-measure slightly, the known limit.
     file.window->content_height = static_cast<int>(file.lines.size());
-    // The extent lets the WM's move operations scroll the band — vertical
-    // via first_visible_row, horizontal via first_visible_column (the
-    // painter honours both). Byte-measured like fkcpp's other v1 text
-    // geometry: non-ASCII lines over-measure slightly, the known limit.
     file.window->content_width = longest_line;
   }
+}
 
-  // TEDI's toggle_line_numbers flips the CURRENT page's per-file flag; the
-  // viewer's command context is the focused window — mapped back to its
-  // file. No focus, nothing happens (TEDI: no page, no toggle). Both the
-  // View menu item and F6 arrive here. (TEDI refuses the toggle in plain-
-  // text mode; the viewer has no such mode.)
-  auto toggle_line_numbers = [&wm, &files] {
-    fkcpp::wm::Window *focused_window = wm.focused_window();
-    if (focused_window == nullptr) {
+void toggle_line_numbers(fkcpp::wm::WindowManager &wm,
+                         std::vector<viewed_file> &files) {
+  // TEDI's toggle flips the CURRENT page's per-file flag; the viewer's
+  // command context is the focused window. No focus, nothing happens
+  // (TEDI: no page, no toggle). Both the View menu item and F6 arrive
+  // here. (TEDI refuses the toggle in plain-text mode; the viewer has no
+  // such mode.)
+  fkcpp::wm::Window *focused = wm.focused_window();
+  if (focused == nullptr) {
+    return;
+  }
+  for (viewed_file &file : files) {
+    if (file.window == focused) {
+      file.show_line_numbers = !file.show_line_numbers;
       return;
     }
-    for (viewed_file &file : files) {
-      if (file.window == focused_window) {
-        file.show_line_numbers = !file.show_line_numbers;
-        return;
-      }
-    }
-  };
+  }
+}
 
+void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                         std::vector<viewed_file> &files) {
   // TEDI's $reload (new_tedi/editor.fky:3102, "reloads the current
   // document") re-runs the focused page's filename through the load path.
   // This viewer loads synchronously, so the same shape is: re-read the
-  // focused file, swap in the new lines, and refresh the owner-data extents
-  // (content_height/width — the WM never assigns those). The scroll stays
-  // where it is, clamped into the new valid range — an adaptation: TEDI
-  // re-enters its async job path; flagged. A failed re-read keeps the old
-  // content and reports through the message line + log, the startup
-  // load-failure shape. File menu item AND ctrl-r arrive here; no focus,
-  // nothing happens (TEDI: no page, no reload).
-  auto reload_focused_file = [&io, &wm, &files] {
-    fkcpp::wm::Window *focused_window = wm.focused_window();
-    if (focused_window == nullptr) {
-      return;
+  // focused file, swap in the new lines, and refresh the owner-data extents.
+  // The scroll stays where it is, clamped into the new valid range — an
+  // adaptation: TEDI re-enters its async job path; flagged. A failed
+  // re-read keeps the old content and reports through the message line +
+  // log, the startup load-failure shape. File menu item AND ctrl-r arrive
+  // here; no focus, nothing happens (TEDI: no page, no reload).
+  fkcpp::wm::Window *focused = wm.focused_window();
+  if (focused == nullptr) {
+    return;
+  }
+  for (viewed_file &file : files) {
+    if (file.window != focused) {
+      continue;
     }
-    for (viewed_file &file : files) {
-      if (file.window != focused_window) {
-        continue;
+    try {
+      const std::string loaded = fkcpp::posix::load_file(file.path);
+      file.lines = split_into_lines(loaded);
+      int longest_line = 0;
+      for (const std::string &line : file.lines) {
+        longest_line = std::max(longest_line, static_cast<int>(line.size()));
       }
-      try {
-        const std::string loaded = fkcpp::posix::load_file(file.path);
-        file.lines = split_into_lines(loaded);
-        int longest_line = 0;
-        for (const std::string &line : file.lines) {
-          longest_line = std::max(longest_line, static_cast<int>(line.size()));
-        }
-        file.window->content_height = static_cast<int>(file.lines.size());
-        file.window->content_width = longest_line;
-        // Clamp the scroll into the range the new content supports: a
-        // reloaded file that shrank would otherwise leave the band past its
-        // end (blank until the user scrolls back).
-        const int band_rows = file.window->height - 1;
-        const int max_first_row =
-            std::max(1, static_cast<int>(file.lines.size()) - band_rows + 1);
-        if (file.window->first_visible_row > max_first_row) {
-          file.window->first_visible_row = max_first_row;
-        }
-        const int max_first_column =
-            std::max(1, longest_line - file.window->width + 1);
-        if (file.window->first_visible_column > max_first_column) {
-          file.window->first_visible_column = max_first_column;
-        }
-      } catch (const std::exception &error) {
-        wm.show_message(0, 5, "could not re-read " + file.path);
-        io.log("text_viewer: " + file.path + ": " + error.what());
+      file.window->content_height = static_cast<int>(file.lines.size());
+      file.window->content_width = longest_line;
+      // Clamp the scroll into the range the new content supports: a
+      // reloaded file that shrank would otherwise leave the band past its
+      // end (blank until the user scrolls back).
+      const int band_rows = file.window->height - 1;
+      const int max_first_row =
+          std::max(1, static_cast<int>(file.lines.size()) - band_rows + 1);
+      if (file.window->first_visible_row > max_first_row) {
+        file.window->first_visible_row = max_first_row;
       }
-      return;
+      const int max_first_column =
+          std::max(1, longest_line - file.window->width + 1);
+      if (file.window->first_visible_column > max_first_column) {
+        file.window->first_visible_column = max_first_column;
+      }
+    } catch (const std::exception &error) {
+      wm.show_message(0, 5, "could not re-read " + file.path);
+      io.log("text_viewer: " + file.path + ": " + error.what());
     }
-  };
+    return;
+  }
+}
 
+void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+                      std::vector<viewed_file> &files) {
   // The menu bar in TEDI's order — File, View, Help — minus the editing
-  // entries: Quit requests exit from anywhere in the loop; View carries
-  // the line-numbers toggle (TEDI's "Line numbers (F6)" label convention);
-  // About shows TEDI's okay_dialog shape. Callbacks fire through the WM's
-  // menu routing — keyboard shortcuts AND mouse clicks both arrive here.
-  wm.add_menu("File", {{"Reread (ctrl-r)", reload_focused_file},
-                       {"Quit application (ctrl-q)",
-                        [&io] { io.exit(EXIT_SUCCESS); }}});
-  wm.add_menu("View", {{"Line numbers (F6)", toggle_line_numbers}});
+  // entries: Reread reloads the focused document; Quit requests exit from
+  // anywhere in the loop; View carries the line-numbers toggle (TEDI's
+  // "Line numbers (F6)" label convention); About shows TEDI's okay_dialog
+  // shape. Callbacks fire through the WM's menu routing — keyboard
+  // shortcuts AND mouse clicks both arrive here.
+  wm.add_menu(
+      "File",
+      {{"Reread (ctrl-r)",
+        [&io, &wm, &files] { reload_focused_file(io, wm, files); }},
+       {"Quit application (ctrl-q)", [&io] { io.exit(EXIT_SUCCESS); }}});
+  wm.add_menu("View", {{"Line numbers (F6)",
+                        [&wm, &files] { toggle_line_numbers(wm, files); }}});
   wm.add_menu("Help", {{"About", [&wm] {
                           wm.open_dialog(fkcpp::wm::Dialog{
                               "About",
@@ -314,22 +396,27 @@ int main(int argument_count, char **arguments) {
                                std::vector<fkcpp::wm::dialog_push_button>{
                                    {"Ok", '\0', nullptr}}}});
                         }}});
+}
 
-  auto flush = [&]() {
-    // The WM's update IS the paint pass AND the diff emitter:
-    // it paints title bars, menu bar, buttons, messages and dialogs
-    // into the Canvas over the app's band paints, then returns the
-    // Terminal's escape diff of everything. One call, one write.
-    std::string output = wm.update();
-    if (!output.empty()) {
-      io.write(output);
-    }
-  };
-
-  // The first pass: paint the bands, then let the WM lay out and emit.
+void flush_pass(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                fkcpp::wm::WindowManager &wm,
+                const std::vector<viewed_file> &files) {
+  // Paint the bands from the current state, then let the WM's update —
+  // the paint pass AND the diff emitter: it paints title bars, menu bar,
+  // buttons, messages and dialogs into the Canvas over the app's band
+  // paints, then returns the Terminal's escape diff of everything. One
+  // call, one write; an empty diff means nothing changed (TEDI's
+  // update_terminal shape).
   paint_all_bands(terminal, wm, files);
-  flush();
+  std::string output = wm.update();
+  if (!output.empty()) {
+    io.write(output);
+  }
+}
 
+void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                    fkcpp::wm::WindowManager &wm,
+                    std::vector<viewed_file> &files) {
   for (;;) {
     try {
       auto events = io.get_events();  // may terminate the process from inside
@@ -346,16 +433,13 @@ int main(int argument_count, char **arguments) {
         if (key_event->code == term::KC::CTRL_Q) {
           io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
         } else if (key_event->code == term::KC::F6) {
-          toggle_line_numbers();  // TEDI's F6 binding for the View toggle
+          toggle_line_numbers(wm, files);  // TEDI's F6 binding
         } else if (key_event->code == term::KC::CTRL_R) {
-          reload_focused_file();  // TEDI's reload of the current document
+          reload_focused_file(io, wm, files);  // TEDI's reload
         }
       }
 
-      // Repaint every band from the (possibly scrolled/resized) state, then
-      // emit whatever changed (TEDI's update_terminal shape).
-      paint_all_bands(terminal, wm, files);
-      flush();
+      flush_pass(io, terminal, wm, files);
     } catch (const std::exception &e) {
       // Funky exit_on_error pattern: the loop is NOT left — request orderly
       // termination with the error text and keep pumping.
@@ -363,3 +447,5 @@ int main(int argument_count, char **arguments) {
     }
   }
 }
+
+}  // namespace
