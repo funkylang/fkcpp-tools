@@ -188,6 +188,13 @@ std::vector<std::string> split_into_lines(const std::string &text) {
 // the view scrolls or the terminal resizes. The Canvas diff turns identical
 // repaints into silence. Lines clip to the band's width; horizontal scroll
 // (first_visible_column) applies the same way vertical does.
+//
+// The geometry is the RESERVED viewport (window.viewport_width/height):
+// what the scrollbars leave for content (Funky's content_width_of /
+// content_height_of). Painting the full band instead would waste draws
+// under the bars and, once the horizontal bar shows, paint one row too
+// many — the WM's move bounds already stop at the reserved viewport, so
+// the painter must agree with it.
 void paint_all_bands(fkcpp::term::Terminal &terminal,
                      const fkcpp::wm::WindowManager &wm,
                      const std::vector<viewed_file> &files) {
@@ -200,11 +207,12 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
       continue;  // closed by its button: the observation was nulled
     }
     const fkcpp::wm::Window &window = *file.window;
-    const int band_rows = window.height - 1;  // the title bar is row zero
+    const int band_rows = window.viewport_height();
     if (band_rows <= 0) {
       continue;  // minimized: the band collapsed to its title line
     }
-    terminal.clear_region(window.x, window.y + 1, window.width, band_rows);
+    terminal.clear_region(window.x, window.y + 1, window.viewport_width(),
+                          band_rows);
     // The horizontal scroll offset is constant across the band's rows;
     // clamped PER LINE below — a short line ends before the offset of a
     // long one, and substr past its size throws (the review caught the
@@ -228,10 +236,10 @@ void paint_all_bands(fkcpp::term::Terminal &terminal,
                            pad_left(logical_row, gutter - 1) + " ");
         terminal.set_fg_color(scheme.text_colour);
       }
-      terminal.draw_text(
-          window.x + gutter, window.y + 1 + row_in_band,
-          line.substr(std::min(column_offset, line.size()),
-                      static_cast<std::size_t>(window.width - gutter)));
+      terminal.draw_text(window.x + gutter, window.y + 1 + row_in_band,
+                         line.substr(std::min(column_offset, line.size()),
+                                     static_cast<std::size_t>(
+                                         window.viewport_width() - gutter)));
     }
   }
 }
@@ -353,15 +361,18 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
       file.window->content_width = longest_line;
       // Clamp the scroll into the range the new content supports: a
       // reloaded file that shrank would otherwise leave the band past its
-      // end (blank until the user scrolls back).
-      const int band_rows = file.window->height - 1;
+      // end (blank until the user scrolls back). The bounds are the
+      // RESERVED viewport — the same numbers the WM's clamps and move
+      // bounds enforce, so the reload never parks the offset somewhere
+      // the next pass pulls back.
+      const int band_rows = file.window->viewport_height();
       const int max_first_row =
           std::max(1, static_cast<int>(file.lines.size()) - band_rows + 1);
       if (file.window->first_visible_row > max_first_row) {
         file.window->first_visible_row = max_first_row;
       }
       const int max_first_column =
-          std::max(1, longest_line - file.window->width + 1);
+          std::max(1, longest_line - file.window->viewport_width() + 1);
       if (file.window->first_visible_column > max_first_column) {
         file.window->first_visible_column = max_first_column;
       }
