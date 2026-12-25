@@ -96,9 +96,9 @@ void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
 
 // Paint + emit one pass: the app's band paints, then the WM's update (the
 // paint pass AND the diff emitter) writes its escape diff through io.
-void flush_pass(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                fkcpp::wm::WindowManager &wm,
-                const std::vector<viewed_file> &files);
+void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                   fkcpp::wm::WindowManager &wm,
+                   const std::vector<viewed_file> &files);
 
 // The event loop: get_events → WM routing → app keys (ctrl-q, F6, ctrl-r)
 // → repaint. Never left; errors request termination and keep pumping.
@@ -124,7 +124,7 @@ int main(int argument_count, char **arguments) {
   load_viewed_files(io, wm, files, argument_count, arguments);
   add_viewer_menus(io, wm, files);
 
-  flush_pass(io, terminal, wm, files);
+  update_screen(io, terminal, wm, files);
   run_event_loop(io, terminal, wm, files);
 }
 
@@ -398,9 +398,9 @@ void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                         }}});
 }
 
-void flush_pass(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                fkcpp::wm::WindowManager &wm,
-                const std::vector<viewed_file> &files) {
+void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
+                   fkcpp::wm::WindowManager &wm,
+                   const std::vector<viewed_file> &files) {
   // Paint the bands from the current state, then let the WM's update —
   // the paint pass AND the diff emitter: it paints title bars, menu bar,
   // buttons, messages and dialogs into the Canvas over the app's band
@@ -439,7 +439,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
         }
       }
 
-      flush_pass(io, terminal, wm, files);
+      update_screen(io, terminal, wm, files);
     } catch (const std::exception &e) {
       // Funky exit_on_error pattern: the loop is NOT left — request orderly
       // termination with the error text and keep pumping.
