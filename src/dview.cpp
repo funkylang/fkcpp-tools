@@ -40,7 +40,8 @@ constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
 
 // The file-list pane's width in cells (fixed for v1; the WM's per-mille
 // shares allow user dragging later, but the layout starts here).
-constexpr int LIST_PANE_WIDTH = 30;
+// Small: the file list is a navigation aid, the main pane gets the space.
+constexpr int LIST_PANE_WIDTH = 20;
 
 // Color theme for semantic tokens. Maps LSP token types to terminal colors.
 struct semantic_color_theme {
