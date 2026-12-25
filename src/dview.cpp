@@ -637,7 +637,8 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
   // clamped to [15, 30] so it stays usable on narrow screens and doesn't
   // dominate wide ones. The WM's resize_pane takes a delta from the default
   // 50/50 split; we compute the delta needed to reach our target width.
-  const int terminal_width = terminal.width;
+  // Use terminal.width if available, otherwise fall back to 80 (common default).
+  const int terminal_width = (terminal.width > 0) ? terminal.width : 80;
   const int list_width = compute_list_pane_width(terminal_width);
   const int default_half = terminal_width / 2;
   const int delta = list_width - default_half;  // negative: shrink the list
