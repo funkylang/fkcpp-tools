@@ -51,12 +51,12 @@ int compute_list_pane_width(int terminal_width) {
 // vocabulary — indices are server-specific) to terminal colors; names not
 // listed here stay the scheme's text colour.
 struct semantic_color_theme {
-  uint32_t keyword = 0x0000FF;       // blue
-  uint32_t string = 0x00AA00;        // green
-  uint32_t comment = 0x808080;       // grey
-  uint32_t number = 0xFF8000;        // orange
-  uint32_t type = 0x800080;          // purple
-  uint32_t function = 0x008080;      // teal
+  uint32_t keyword = 0x0000FF;   // blue
+  uint32_t string = 0x00AA00;    // green
+  uint32_t comment = 0x808080;   // grey
+  uint32_t number = 0xFF8000;    // orange
+  uint32_t type = 0x800080;      // purple
+  uint32_t function = 0x008080;  // teal
 };
 
 // Diff line colors: removed lines get a red background, added/changed
@@ -99,11 +99,11 @@ const char *verdict_label(verdict value) {
 // the LCS diff interleaves them into display rows at paint time. The
 // verdict is the review state.
 struct review_file {
-  std::string path;              // repo-relative, as git reports it
-  std::vector<std::string> lines;      // after content
+  std::string path;                       // repo-relative, as git reports it
+  std::vector<std::string> lines;         // after content
   std::vector<std::string> before_lines;  // empty = added file
-  bool is_added = false;         // not in the before tree
-  bool is_deleted = false;       // removed: shown from before content
+  bool is_added = false;                  // not in the before tree
+  bool is_deleted = false;                // removed: shown from before content
   verdict review_verdict = verdict::NONE;
   fkcpp::wm::Window *window = nullptr;  // WM observation, may be nulled
 };
@@ -117,8 +117,10 @@ struct review_set {
   std::vector<review_file> files;
   fkcpp::wm::Window *list_window = nullptr;  // WM observation, may be nulled
   fkcpp::wm::Window *main_window = nullptr;  // WM observation, may be nulled
-  std::unique_ptr<fkcpp::lsp::Client> lsp_client;  // LSP client for semantic tokens
-  std::map<std::string, std::vector<fkcpp::lsp::SemanticToken>> token_cache;  // file path -> tokens
+  std::unique_ptr<fkcpp::lsp::Client>
+      lsp_client;  // LSP client for semantic tokens
+  std::map<std::string, std::vector<fkcpp::lsp::SemanticToken>>
+      token_cache;  // file path -> tokens
 };
 
 // ---------------------------------------------------------------------------
@@ -153,8 +155,9 @@ struct diff_row {
 
 // The aligned display sequence (context/removed/added interleaved),
 // built from an LCS walk. This is what the main pane paints.
-std::vector<diff_row> compute_display_rows(const std::vector<std::string> &before,
-                                           const std::vector<std::string> &after);
+std::vector<diff_row> compute_display_rows(
+    const std::vector<std::string> &before,
+    const std::vector<std::string> &after);
 
 int line_number_gutter_width(const review_file &file);
 
@@ -182,16 +185,16 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
 // Paint the file-list pane: one row per review-set entry, with verdict
 // markers and selection highlight. The selected row is `selected_index`.
 void paint_file_list(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm,
-                     const review_set &set, int selected_index);
+                     const fkcpp::wm::WindowManager &wm, const review_set &set,
+                     int selected_index);
 
 // Paint the main pane: the selected file's diff — context lines plain,
 // removed lines on red, added/changed lines on green (the interleaved
 // display rows). After-file line numbers in the gutter; LSP semantic
 // tokens applied as foreground colors where available.
 void paint_main_content(fkcpp::term::Terminal &terminal,
-                        const fkcpp::wm::WindowManager &wm,
-                        review_set &set, int selected_index);
+                        const fkcpp::wm::WindowManager &wm, review_set &set,
+                        int selected_index);
 
 // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
@@ -365,23 +368,23 @@ review_set resolve_review_set(const std::string &path_argument) {
       try {
         if (file.is_deleted) {
           // Deleted: show the BEFORE content (from HEAD), marked removed.
-          const std::string before = run_git(
-              set.repo_path, {"show", "HEAD:" + file.path});
+          const std::string before =
+              run_git(set.repo_path, {"show", "HEAD:" + file.path});
           file.before_lines = split_into_lines(before);
           file.lines = {};  // no after content
         } else if (file.is_added) {
           // Added: read from the working tree.
-          const std::string loaded = fkcpp::posix::load_file(
-              set.repo_path + "/" + file.path);
+          const std::string loaded =
+              fkcpp::posix::load_file(set.repo_path + "/" + file.path);
           file.lines = split_into_lines(loaded);
           file.before_lines = {};  // empty = added
         } else {
           // Modified: before from HEAD, after from the working tree.
-          const std::string before = run_git(
-              set.repo_path, {"show", "HEAD:" + file.path});
+          const std::string before =
+              run_git(set.repo_path, {"show", "HEAD:" + file.path});
           file.before_lines = split_into_lines(before);
-          const std::string after = fkcpp::posix::load_file(
-              set.repo_path + "/" + file.path);
+          const std::string after =
+              fkcpp::posix::load_file(set.repo_path + "/" + file.path);
           file.lines = split_into_lines(after);
         }
       } catch (const std::exception &error) {
@@ -398,8 +401,8 @@ review_set resolve_review_set(const std::string &path_argument) {
     // review HEAD's most recent commit. List the files it touched (git show
     // --name-only HEAD), then for each, before = HEAD^, after = HEAD.
     set.base_ref = "HEAD";
-    const std::string head_files = run_git(
-        set.repo_path, {"show", "--name-only", "--format=", "HEAD"});
+    const std::string head_files =
+        run_git(set.repo_path, {"show", "--name-only", "--format=", "HEAD"});
     std::size_t line_start = 0;
     while (line_start <= head_files.size()) {
       const std::size_t line_feed = head_files.find('\n', line_start);
@@ -426,8 +429,8 @@ review_set resolve_review_set(const std::string &path_argument) {
     // HEAD's commit have no after content — same shape as pending.
     for (review_file &file : set.files) {
       try {
-        const std::string after = run_git(
-            set.repo_path, {"show", "HEAD:" + file.path});
+        const std::string after =
+            run_git(set.repo_path, {"show", "HEAD:" + file.path});
         file.lines = split_into_lines(after);
       } catch (const std::exception &) {
         // Deleted in HEAD: no after content. Try the before from HEAD^.
@@ -435,8 +438,8 @@ review_set resolve_review_set(const std::string &path_argument) {
         file.lines = {};
       }
       try {
-        const std::string before = run_git(
-            set.repo_path, {"show", "HEAD^:" + file.path});
+        const std::string before =
+            run_git(set.repo_path, {"show", "HEAD^:" + file.path});
         file.before_lines = split_into_lines(before);
       } catch (const std::exception &) {
         // Added in HEAD's commit: no before content.
@@ -465,7 +468,8 @@ void load_review_state(review_set &set) {
       }
       const std::size_t line_end =
           line_feed == std::string::npos ? content.size() : line_feed;
-      const std::string line = content.substr(line_start, line_end - line_start);
+      const std::string line =
+          content.substr(line_start, line_end - line_start);
       const std::size_t space = line.find(' ');
       if (space != std::string::npos) {
         const std::string path = line.substr(0, space);
@@ -647,7 +651,8 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
   // The list window goes in the FIRST half (the root's original leaf). Get
   // its handle to create the window there.
   const fkcpp::wm::PaneHandle first_pane = wm.first_child_handle(root);
-  fkcpp::wm::Window &list_window = wm.create_window_in_pane(first_pane, "Files");
+  fkcpp::wm::Window &list_window =
+      wm.create_window_in_pane(first_pane, "Files");
 
   // The main window goes in the second half (the pane we got from split).
   fkcpp::wm::Window &main_window = wm.create_window_in_pane(main_pane, "Main");
@@ -698,8 +703,8 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
 }
 
 void paint_file_list(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm,
-                     const review_set &set, int selected_index) {
+                     const fkcpp::wm::WindowManager &wm, const review_set &set,
+                     int selected_index) {
   // Paint the file-list pane: one row per review-set entry, with verdict
   // markers and selection highlight. The selected row gets a reverse-video
   // background; changed files show a "+" or "D" marker on the left.
@@ -752,8 +757,8 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
 }
 
 void paint_main_content(fkcpp::term::Terminal &terminal,
-                        const fkcpp::wm::WindowManager &wm,
-                        review_set &set, int selected_index) {
+                        const fkcpp::wm::WindowManager &wm, review_set &set,
+                        int selected_index) {
   // Paint the main pane: the selected file's interleaved diff display —
   // removed lines on red, added/changed lines on green, context plain.
   // The tints adapt to the scheme (pale for light, muted darks otherwise);
@@ -803,16 +808,19 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
     std::string language = fkcpp::lsp::detect_language(file.path);
     std::string full_path = set.repo_path + "/" + file.path;
     std::string content;
-    for (const auto& line : file.lines) {
+    for (const auto &line : file.lines) {
       content += line + "\n";
     }
     try {
       std::vector<fkcpp::lsp::SemanticToken> tokens =
           set.lsp_client->request_semantic_tokens(language, full_path, content);
       cache_it = set.token_cache.emplace(file.path, std::move(tokens)).first;
-    } catch (const std::exception&) {
+    } catch (const std::exception &) {
       // LSP failed — cache empty tokens, continue without highlighting.
-      cache_it = set.token_cache.emplace(file.path, std::vector<fkcpp::lsp::SemanticToken>{}).first;
+      cache_it =
+          set.token_cache
+              .emplace(file.path, std::vector<fkcpp::lsp::SemanticToken>{})
+              .first;
     }
   }
   tokens_ptr = &cache_it->second;
@@ -829,9 +837,9 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
   // stay the scheme's text colour.
   std::vector<uint32_t> type_colors;
   if (set.lsp_client) {
-    const std::vector<std::string>& legend =
+    const std::vector<std::string> &legend =
         set.lsp_client->token_legend(fkcpp::lsp::detect_language(file.path));
-    for (const std::string& name : legend) {
+    for (const std::string &name : legend) {
       uint32_t color = scheme.text_colour;
       if (name == "comment") {
         color = theme.comment;
@@ -874,8 +882,8 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
       static_cast<std::size_t>(main_window->first_visible_column - 1);
   const int width = main_window->viewport_width() - gutter;
 
-  for (int row_in_band = 0; row_in_band < band_rows &&
-                          row_in_band < static_cast<int>(rows.size());
+  for (int row_in_band = 0;
+       row_in_band < band_rows && row_in_band < static_cast<int>(rows.size());
        ++row_in_band) {
     const int display_row = main_window->first_visible_row + row_in_band - 1;
     if (display_row >= static_cast<int>(rows.size())) {
@@ -934,23 +942,20 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
       } else if (hit != nullptr) {
         // At/inside the token: its colour up to the token's end.
         segment = std::min(
-            segment,
-            hit->start_char + hit->length - static_cast<int>(pos));
+            segment, hit->start_char + hit->length - static_cast<int>(pos));
         if (hit->token_type >= 0 &&
             static_cast<std::size_t>(hit->token_type) < type_colors.size()) {
           fg = type_colors[static_cast<std::size_t>(hit->token_type)];
         }
       }
-      segment = std::min(
-          segment, static_cast<int>(row.text.size() - pos));
+      segment = std::min(segment, static_cast<int>(row.text.size() - pos));
       if (segment <= 0) {
         break;  // no progress — stop (defensive against odd token data)
       }
       terminal.set_fg_color(fg);
-      terminal.draw_text(main_window->x + gutter + drawn,
-                         main_window->y + 1 + row_in_band,
-                         row.text.substr(
-                             pos, static_cast<std::size_t>(segment)));
+      terminal.draw_text(
+          main_window->x + gutter + drawn, main_window->y + 1 + row_in_band,
+          row.text.substr(pos, static_cast<std::size_t>(segment)));
       drawn += segment;
       pos += static_cast<std::size_t>(segment);
     }
@@ -964,35 +969,36 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                      review_set &set, int &selected_index) {
   // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
-  wm.add_menu(
-      "File",
-      {{"Quit application (ctrl-q)", [&io] { io.exit(EXIT_SUCCESS); }}});
+  wm.add_menu("File", {{"Quit application (ctrl-q)",
+                        [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu(
       "Review",
-      {{"Mark seen (o)", [&set, &selected_index] {
-           if (selected_index >= 0 &&
-               selected_index < static_cast<int>(set.files.size())) {
-             set.files[static_cast<std::size_t>(selected_index)]
-                 .review_verdict = verdict::SEEN;
-             save_review_state(set);
-           }
-         }},
-       {"Mark ok (s)", [&set, &selected_index] {
-         if (selected_index >= 0 &&
-             selected_index < static_cast<int>(set.files.size())) {
-           set.files[static_cast<std::size_t>(selected_index)]
-               .review_verdict = verdict::OK;
-           save_review_state(set);
-         }
-       }},
+      {{"Mark seen (o)",
+        [&set, &selected_index] {
+          if (selected_index >= 0 &&
+              selected_index < static_cast<int>(set.files.size())) {
+            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
+                verdict::SEEN;
+            save_review_state(set);
+          }
+        }},
+       {"Mark ok (s)",
+        [&set, &selected_index] {
+          if (selected_index >= 0 &&
+              selected_index < static_cast<int>(set.files.size())) {
+            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
+                verdict::OK;
+            save_review_state(set);
+          }
+        }},
        {"Mark needs-changes (n)", [&set, &selected_index] {
-         if (selected_index >= 0 &&
-             selected_index < static_cast<int>(set.files.size())) {
-           set.files[static_cast<std::size_t>(selected_index)]
-               .review_verdict = verdict::NEEDS_CHANGES;
-           save_review_state(set);
-         }
-       }}});
+          if (selected_index >= 0 &&
+              selected_index < static_cast<int>(set.files.size())) {
+            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
+                verdict::NEEDS_CHANGES;
+            save_review_state(set);
+          }
+        }}});
   wm.add_menu("Help", {{"About", [&wm] {
                           wm.open_dialog(fkcpp::wm::Dialog{
                               "About",
@@ -1042,22 +1048,22 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
         } else if (key_event->code == 'o') {
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)]
-                .review_verdict = verdict::SEEN;
+            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
+                verdict::SEEN;
             save_review_state(set);
           }
         } else if (key_event->code == 's') {
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)]
-                .review_verdict = verdict::OK;
+            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
+                verdict::OK;
             save_review_state(set);
           }
         } else if (key_event->code == 'n') {
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)]
-                .review_verdict = verdict::NEEDS_CHANGES;
+            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
+                verdict::NEEDS_CHANGES;
             save_review_state(set);
           }
         } else if (key_event->code == term::KC::CURSOR_UP) {
