@@ -8,9 +8,10 @@
 // file argument titled with its path, cursor-less windows so the WM's
 // navigation keys SCROLL the band, a File>Reread / File>Quit / View>Line
 // numbers / Help>About menu bar, load errors as message-line reports (TEDI's
-// show_error_message shape), and the content painted into each window's
-// band from the current colour scheme every pass. Ctrl-Q requests exit; the
-// loop is never left.
+// show_error_message shape), and the content drawn into each window's CANVAS
+// on change only — the WM clears + blits the visible slice every pass
+// (window-canvas concept Step 2: scrolling is a pure view offset, no app
+// work). Ctrl-Q requests exit; the loop is never left.
 //
 // Layout: declarations first, main in the middle, all function definitions
 // after it — read main for the whole story, drop down for the details.
@@ -63,9 +64,11 @@ std::string pad_left(int number, int width);
 
 std::vector<std::string> split_into_lines(const std::string &text);
 
-void paint_all_bands(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm,
-                     const std::vector<viewed_file> &files);
+// Draw one viewed file into its window's canvas — the canvas IS the
+// window's content (the WM clears + blits it); called on content change
+// only (load, reload, the F6 toggle), never per pass.
+void draw_file_into_canvas(viewed_file &file,
+                           const fkcpp::wm::colour_scheme &scheme);
 
 // Terminal bring-up: mouse reporting mode, initialize (the protocol's
 // failure shape — on error this posts the exit request and pumps until
@@ -94,16 +97,13 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
 void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                       std::vector<viewed_file> &files);
 
-// Paint + emit one pass: the app's band paints, then the WM's update (the
-// paint pass AND the diff emitter) writes its escape diff through io.
-void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                   fkcpp::wm::WindowManager &wm,
-                   const std::vector<viewed_file> &files);
+// The WM's update IS the pass: clear + blit + chrome + diff, written
+// through io. The app draws into canvases on content change only.
+void update_screen(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm);
 
 // The event loop: get_events → WM routing → app keys (ctrl-q, F6, ctrl-r)
 // → repaint. Never left; errors request termination and keep pumping.
-void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                    fkcpp::wm::WindowManager &wm,
+void run_event_loop(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                     std::vector<viewed_file> &files);
 
 }  // namespace
@@ -131,8 +131,8 @@ int main(int argument_count, char **arguments) {
   load_viewed_files(io, wm, files, argument_count, arguments);
   add_viewer_menus(io, wm, files);
 
-  update_screen(io, terminal, wm, files);
-  run_event_loop(io, terminal, wm, files);
+  update_screen(io, wm);
+  run_event_loop(io, wm, files);
 }
 
 namespace {
@@ -188,66 +188,51 @@ std::vector<std::string> split_into_lines(const std::string &text) {
   return lines;
 }
 
-// Paint every viewed file's visible band from the current scheme: clear
-// the band (rows below the title bar), then draw the lines starting at the
-// window's first_visible_row — the WM's move operations keep that scroll
-// state current, and re-clearing every pass is what leaves no residue when
-// the view scrolls or the terminal resizes. The Canvas diff turns identical
-// repaints into silence. Lines clip to the band's width; horizontal scroll
-// (first_visible_column) applies the same way vertical does.
-//
-// The geometry is the RESERVED viewport (window.viewport_width/height):
-// what the scrollbars leave for content (Funky's content_width_of /
-// content_height_of). Painting the full band instead would waste draws
-// under the bars and, once the horizontal bar shows, paint one row too
-// many — the WM's move bounds already stop at the reserved viewport, so
-// the painter must agree with it.
-void paint_all_bands(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm,
-                     const std::vector<viewed_file> &files) {
-  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
-  terminal.set_bg_color(scheme.background_colour);
-  terminal.set_fg_color(scheme.text_colour);
-  terminal.clear_text_attributes();
-  for (const viewed_file &file : files) {
-    if (file.window == nullptr) {
-      continue;  // closed by its button: the observation was nulled
+// Draw one file into its window's canvas — the canvas IS the window's
+// content (settled 2026-12-26, window-canvas concept Step 2): every line
+// sits at its own content row, columns [gutter][text], exactly TEDI's
+// shape (the page is pure document lines; the line numbers are a
+// decoration strip adjoined to each rendered line, editor.fky's
+// $decorate). The WM's blit places the visible slice on screen and the
+// scroll offsets select which part — the app does NO scroll math.
+// Drawing happens on content change (load, reload, the F6 toggle), never
+// per pass: a scroll needs zero app work, Michael's model. Lines clip to
+// the canvas by construction (Canvas bounds-checks every cell).
+void draw_file_into_canvas(viewed_file &file,
+                           const fkcpp::wm::colour_scheme &scheme) {
+  if (file.window == nullptr) {
+    return;  // closed by its button: the observation was nulled
+  }
+  fkcpp::wm::Window &window = *file.window;
+  const int gutter = line_number_gutter_width(file);
+  int longest_line = 0;
+  for (const std::string &line : file.lines) {
+    longest_line = std::max(longest_line, static_cast<int>(line.size()));
+  }
+  // The canvas is content-sized: one row per file line, gutter + text
+  // columns. set_content_size keeps the extent and the canvas in
+  // lockstep (the WM's move bounds read the extent); an empty file gets
+  // a 0x0 canvas = no blit = the band clears to the background (TEDI's
+  // empty page). The canvas drawing state carries the scheme's colours —
+  // the WM's per-pass band clear reads the background from it.
+  window.set_content_size(gutter + longest_line,
+                          static_cast<int>(file.lines.size()));
+  window.canvas.set_bg_color(scheme.background_colour);
+  window.canvas.set_fg_color(scheme.text_colour);
+  window.canvas.clear_text_attributes();
+  window.canvas.clear();
+  for (std::size_t i = 0; i < file.lines.size(); ++i) {
+    const int row = static_cast<int>(i);
+    if (gutter > 0) {
+      // TEDI's add_line_number: GREY number right-aligned in the digit
+      // columns, then the space separator; the text colour returns for
+      // the line itself.
+      window.canvas.set_fg_color(LINE_NUMBER_GREY);
+      window.canvas.draw_text(
+          0, row, pad_left(static_cast<int>(i + 1), gutter - 1) + " ");
+      window.canvas.set_fg_color(scheme.text_colour);
     }
-    const fkcpp::wm::Window &window = *file.window;
-    const int band_rows = window.viewport_height();
-    if (band_rows <= 0) {
-      continue;  // minimized: the band collapsed to its title line
-    }
-    terminal.clear_region(window.x, window.y + 1, window.viewport_width(),
-                          band_rows);
-    // The horizontal scroll offset is constant across the band's rows;
-    // clamped PER LINE below — a short line ends before the offset of a
-    // long one, and substr past its size throws (the review caught the
-    // crash: scrolling right on mixed-length files killed the app).
-    const std::size_t column_offset =
-        static_cast<std::size_t>(window.first_visible_column - 1);
-    const int gutter = line_number_gutter_width(file);
-    for (int row_in_band = 0; row_in_band < band_rows; ++row_in_band) {
-      const int logical_row = window.first_visible_row + row_in_band;
-      if (logical_row > static_cast<int>(file.lines.size())) {
-        break;  // past the end: the clear already blanked the rest
-      }
-      const std::string &line =
-          file.lines[static_cast<std::size_t>(logical_row - 1)];
-      if (gutter > 0) {
-        // TEDI's add_line_number: GREY number right-aligned in the digit
-        // columns, then the space separator; the text colour returns for
-        // the line itself.
-        terminal.set_fg_color(LINE_NUMBER_GREY);
-        terminal.draw_text(window.x, window.y + 1 + row_in_band,
-                           pad_left(logical_row, gutter - 1) + " ");
-        terminal.set_fg_color(scheme.text_colour);
-      }
-      terminal.draw_text(window.x + gutter, window.y + 1 + row_in_band,
-                         line.substr(std::min(column_offset, line.size()),
-                                     static_cast<std::size_t>(
-                                         window.viewport_width() - gutter)));
-    }
+    window.canvas.draw_text(gutter, row, file.lines[i]);
   }
 }
 
@@ -305,17 +290,13 @@ void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
     // app's feet, so the notification nulls the observation instead of
     // leaving a dangling pointer for the paint pass.
     file.window->on_close = [&file] { file.window = nullptr; };
-    int longest_line = 0;
-    for (const std::string &line : file.lines) {
-      longest_line = std::max(longest_line, static_cast<int>(line.size()));
-    }
-    // The extents are owner data (the WM never assigns them): they let the
-    // move operations scroll the band — vertical via first_visible_row,
-    // horizontal via first_visible_column (the painter honours both).
-    // Byte-measured like fkcpp's other v1 text geometry: non-ASCII lines
-    // over-measure slightly, the known limit.
-    file.window->content_height = static_cast<int>(file.lines.size());
-    file.window->content_width = longest_line;
+    // The canvas IS the window's content: draw the file into it once (the
+    // WM's blit shows the visible slice; scrolling needs no redraw). The
+    // extent rides along — set_content_size keeps canvas and extent in
+    // lockstep so the move bounds scroll correctly. Byte-measured like
+    // fkcpp's other v1 text geometry: non-ASCII lines over-measure
+    // slightly, the known limit.
+    draw_file_into_canvas(file, wm.current_colour_scheme());
   }
 }
 
@@ -333,6 +314,10 @@ void toggle_line_numbers(fkcpp::wm::WindowManager &wm,
   for (viewed_file &file : files) {
     if (file.window == focused) {
       file.show_line_numbers = !file.show_line_numbers;
+      // The gutter width changed — redraw the canvas so the numbers and
+      // the shifted text land in it (the content-change draw path; the
+      // WM's next update blits the new canvas).
+      draw_file_into_canvas(file, wm.current_colour_scheme());
       return;
     }
   }
@@ -360,12 +345,11 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
     try {
       const std::string loaded = fkcpp::posix::load_file(file.path);
       file.lines = split_into_lines(loaded);
-      int longest_line = 0;
-      for (const std::string &line : file.lines) {
-        longest_line = std::max(longest_line, static_cast<int>(line.size()));
-      }
-      file.window->content_height = static_cast<int>(file.lines.size());
-      file.window->content_width = longest_line;
+      // The canvas IS the window's content: redraw it with the new lines
+      // (set_content_size resizes the canvas and refreshes the extent in
+      // one step — the old cells past the new end are lost, exactly the
+      // shrink semantics).
+      draw_file_into_canvas(file, wm.current_colour_scheme());
       // Clamp the scroll into the range the new content supports: a
       // reloaded file that shrank would otherwise leave the band past its
       // end (blank until the user scrolls back). The bounds are the
@@ -378,8 +362,8 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
       if (file.window->first_visible_row > max_first_row) {
         file.window->first_visible_row = max_first_row;
       }
-      const int max_first_column =
-          std::max(1, longest_line - file.window->viewport_width() + 1);
+      const int max_first_column = std::max(
+          1, file.window->content_width - file.window->viewport_width() + 1);
       if (file.window->first_visible_column > max_first_column) {
         file.window->first_visible_column = max_first_column;
       }
@@ -416,24 +400,22 @@ void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                         }}});
 }
 
-void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                   fkcpp::wm::WindowManager &wm,
-                   const std::vector<viewed_file> &files) {
-  // Paint the bands from the current state, then let the WM's update —
-  // the paint pass AND the diff emitter: it paints title bars, menu bar,
-  // buttons, messages and dialogs into the Canvas over the app's band
-  // paints, then returns the Terminal's escape diff of everything. One
+void update_screen(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm) {
+  // The WM's update IS the whole pass now (settled 2026-12-26, window-
+  // canvas concept Step 2): it clears each window's content band, blits
+  // the canvas's visible slice, paints title bars, menu bar, buttons,
+  // messages and dialogs over it, and returns the Terminal's escape diff
+  // of everything. The app draws into the canvases on CONTENT change
+  // only (load, reload, the F6 toggle) — a scroll needs no app work. One
   // call, one write; an empty diff means nothing changed (TEDI's
   // update_terminal shape).
-  paint_all_bands(terminal, wm, files);
   std::string output = wm.update();
   if (!output.empty()) {
     io.write(output);
   }
 }
 
-void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                    fkcpp::wm::WindowManager &wm,
+void run_event_loop(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                     std::vector<viewed_file> &files) {
   for (;;) {
     try {
@@ -457,7 +439,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
         }
       }
 
-      update_screen(io, terminal, wm, files);
+      update_screen(io, wm);
     } catch (const std::exception &e) {
       // Funky exit_on_error pattern: the loop is NOT left — request orderly
       // termination with the error text and keep pumping.

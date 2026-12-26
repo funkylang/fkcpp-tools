@@ -190,6 +190,13 @@ struct review_set {
   // max scroll (the landed block sits BELOW the view top), so retracing
   // needs memory of where the walk actually is.
   std::map<std::string, int> diff_walk_state;
+  // Canvas redraw tracking (window-canvas concept Step 2): the canvases
+  // are drawn on CONTENT change only; these observe what changed around
+  // them. The selection index the main canvas was last drawn for, and the
+  // list band's width when the list canvas was last drawn (the ellipsis
+  // clip width derives from the geometry — a resize redraws the list).
+  int drawn_selection_index = -1;
+  int drawn_list_band_width = -1;
 };
 
 // ---------------------------------------------------------------------------
@@ -273,18 +280,28 @@ review_set resolve_review_set_or_fail(const std::string &path_argument,
 void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
                          const fkcpp::term::Terminal &terminal);
 
-// Paint the file-list pane: one row per review-set entry, with verdict
-// markers and selection highlight. The selected row is the list window's
-// cursor (selected_file_index).
-void paint_file_list(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm, const review_set &set);
+// Draw the file list into the list window's canvas — one row per
+// review-set entry at its content row, with verdict markers and selection
+// highlight (the WM's blit places the visible slice; scrolling needs no
+// app work). Called on content change (verdict keys, load) and when the
+// band geometry changed underneath (resize hook in update_screen).
+void draw_file_list_into_canvas(fkcpp::wm::WindowManager &wm, review_set &set);
 
-// Paint the main pane: the selected file's diff — context lines plain,
-// removed lines on red, added/changed lines on green (the interleaved
-// display rows). After-file line numbers in the gutter; LSP semantic
-// tokens applied as foreground colors where available.
-void paint_main_content(fkcpp::term::Terminal &terminal,
-                        const fkcpp::wm::WindowManager &wm, review_set &set);
+// Draw the selected file's diff into the main window's canvas — the
+// interleaved display rows at their content rows: context plain, removed
+// on red, added/changed on green; gutter numbers, LSP semantic tokens and
+// lexical accents ride along. Called on selection change, verdict change
+// (the label shifts row widths) and load.
+void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
+                                   review_set &set);
+
+// The viewport-pinned chrome the canvases cannot carry: the list pane's
+// separator rule and the main pane's change-overview bar. Painted
+// app-side AFTER the WM's blit (the blit would overwrite canvas cells at
+// those columns), then diffed through a second Terminal::update() in the
+// same frame — update_screen owns that pair.
+void paint_pane_chrome(fkcpp::term::Terminal &terminal,
+                       const fkcpp::wm::WindowManager &wm, review_set &set);
 
 // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
@@ -1048,116 +1065,92 @@ int selected_file_index(const fkcpp::wm::Window &list_window) {
   return *list_window.cursor_row - 1;
 }
 
-void paint_file_list(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm, const review_set &set) {
-  // Paint the file-list pane: one row per review-set entry, with verdict
-  // markers and selection highlight. The selected row is the list window's
-  // cursor (selected_file_index). The selection highlight gets a reverse-video
-  // background; changed files show a "+" or "D" marker on the left.
-  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
-  terminal.set_bg_color(scheme.background_colour);
-  terminal.set_fg_color(scheme.text_colour);
-  terminal.clear_text_attributes();
-
-  // Track the list window pointer from build_review_layout (the WM does not
-  // expose all_windows(); the app owns the observation).
+void draw_file_list_into_canvas(fkcpp::wm::WindowManager &wm, review_set &set) {
+  // Draw every file row into the list window's canvas at its content row
+  // (window-canvas concept Step 2): the WM's blit places the visible
+  // slice, so scrolling needs no app work — and unlike the old per-pass
+  // paint (which ignored first_visible_row), the canvas model keeps rows
+  // and scroll offset in lockstep by construction. Verdict markers, the
+  // selection highlight and the ellipsis clip all live at content
+  // coordinates; the separator rule is viewport-pinned chrome and rides
+  // paint_pane_chrome instead.
   fkcpp::wm::Window *list_window = set.list_window;
   if (list_window == nullptr) {
     return;  // closed by its button — the pane is gone
   }
-
-  const int band_rows = list_window->viewport_height();
-  if (band_rows <= 0) {
-    return;  // minimized: the band collapsed to its title line
-  }
-  terminal.clear_region(list_window->x, list_window->y + 1,
-                        list_window->viewport_width(), band_rows);
-
+  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
   const int selected_index = selected_file_index(*list_window);
 
-  // Draw each file's row. The selection highlight covers the full width.
-  for (int row = 0; row < band_rows && row < static_cast<int>(set.files.size());
-       ++row) {
+  // The clip width for row text: the reserved viewport minus the
+  // separator column — with the vertical bar showing the highlight ends
+  // one column before the rule; without it, at the band edge. Geometry-
+  // derived — the resize hook in update_screen redraws when the viewport
+  // changes underneath (a resize, or the bar arming on a file-count
+  // change, which redraws anyway).
+  const int clip_width = std::max(1, list_window->viewport_width() - 1);
+  set.drawn_list_band_width = list_window->viewport_width();
+
+  // The canvas is content-sized: one row per file, uniform clip width.
+  list_window->set_content_size(clip_width, static_cast<int>(set.files.size()));
+  list_window->canvas.set_bg_color(scheme.background_colour);
+  list_window->canvas.set_fg_color(scheme.text_colour);
+  list_window->canvas.clear_text_attributes();
+  list_window->canvas.clear();
+
+  for (int row = 0; row < static_cast<int>(set.files.size()); ++row) {
     const review_file &file = set.files[static_cast<std::size_t>(row)];
-    const int canvas_y = list_window->y + 1 + row;
 
-    // Selection highlight: reverse video across the band width (minus the
-    // separator column at the right edge, so the rule stays unbroken).
-    const int text_width = list_window->viewport_width() - 2;
-    if (row == selected_index) {
-      terminal.set_bg_color(scheme.text_colour);
-      terminal.set_fg_color(scheme.background_colour);
-      terminal.draw_text(list_window->x, canvas_y,
-                         std::string(static_cast<std::size_t>(std::max(
-                                         0, list_window->viewport_width() - 1)),
-                                     ' '));
-    } else {
-      terminal.set_bg_color(scheme.background_colour);
-      terminal.set_fg_color(scheme.text_colour);
-    }
-
-    // The row text: marker (if changed/deleted) + path + verdict label.
-    std::string row_text = "  " + file.path;
+    // The row text: indent + path + verdict label, ellipsis-clipped to
+    // the canvas width (long paths end in an ellipsis instead of being
+    // hard-cut at the band edge — the UX the clipping fix settled on).
+    std::string row_text = " " + file.path;
     const char *label = verdict_label(file.review_verdict);
     if (label[0] != '\0') {
       row_text += " [" + std::string(label) + "]";
     }
-    // Clip to the band: text starts at x+1 and must not reach the
-    // separator column — long paths end in an ellipsis instead of
-    // bleeding into the main pane (the unclipped draw_text was a real
-    // overflow: the Canvas clips at the screen edge, not the band edge).
-    if (text_width >= 1) {
-      if (row_text.size() > static_cast<std::size_t>(text_width)) {
-        row_text =
-            row_text.substr(0, static_cast<std::size_t>(text_width - 1)) +
-            "\u2026";
-      }
-      terminal.draw_text(list_window->x + 1, canvas_y, row_text);
+    if (row_text.size() > static_cast<std::size_t>(clip_width)) {
+      row_text = row_text.substr(0, static_cast<std::size_t>(clip_width - 1)) +
+                 "\u2026";
     }
 
-    // Reset colours after the row.
-    terminal.set_bg_color(scheme.background_colour);
-    terminal.set_fg_color(scheme.text_colour);
-  }
+    // The selected row: reverse video across the canvas width (the old
+    // band-width highlight), then the text in the swapped pair.
+    if (row == selected_index) {
+      list_window->canvas.set_bg_color(scheme.text_colour);
+      list_window->canvas.set_fg_color(scheme.background_colour);
+      list_window->canvas.draw_text(
+          0, row, std::string(static_cast<std::size_t>(clip_width), ' '));
+    } else {
+      list_window->canvas.set_bg_color(scheme.background_colour);
+      list_window->canvas.set_fg_color(scheme.text_colour);
+    }
+    list_window->canvas.draw_text(0, row, row_text);
 
-  // The pane separator (settled 2026-12-26): a light vertical rule down
-  // the list band's right-edge column, so the file list and the main
-  // content read as distinct regions. Content rows only — the WM title
-  // bars above carry their own tints, and the selection highlight stops
-  // one column short so the rule stays unbroken. App-side by choice: the
-  // WM's band layout and its geometry pins are a settled layer; a divider
-  // there is a library conversation (recorded as an improvement idea),
-  // not tonight's accent.
-  const int separator_column =
-      list_window->x + list_window->viewport_width() - 1;
-  terminal.set_bg_color(scheme.background_colour);
-  terminal.set_fg_color(scheme.text_colour);
-  for (int row = 0; row < band_rows; ++row) {
-    terminal.draw_text(separator_column, list_window->y + 1 + row,
-                       std::u32string(1, U'\u2502'));  // │
+    // Reset colours after the row.
+    list_window->canvas.set_bg_color(scheme.background_colour);
+    list_window->canvas.set_fg_color(scheme.text_colour);
   }
 }
 
-void paint_main_content(fkcpp::term::Terminal &terminal,
-                        const fkcpp::wm::WindowManager &wm, review_set &set) {
-  // Paint the main pane: the selected file's diff — context lines plain,
-  // removed lines on red, added/changed lines on green (the interleaved
-  // display rows). The tints adapt to the scheme (pale for light, muted darks
-  // otherwise); the foreground stays the scheme's text colour so it reads on
-  // all of them. Semantic tokens from LSP ride as foreground colors.
-  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
-  terminal.set_bg_color(scheme.background_colour);
-  terminal.set_fg_color(scheme.text_colour);
-  terminal.clear_text_attributes();
-
+void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
+                                   review_set &set) {
+  // Draw the selected file's diff into the main window's canvas — the
+  // window-canvas concept Step 2: every display row sits at its content
+  // row, columns [gutter][text]; the WM's blit places the visible slice
+  // and the scroll offsets select which part. The app does NO scroll math
+  // and NO per-pass paint: drawing happens on selection / verdict / load
+  // change only. Context lines plain, removed on red, added/changed on
+  // green (the interleaved display rows); tints adapt to the scheme; LSP
+  // semantic tokens and lexical accents ride as foreground colours.
   if (set.files.empty() || set.list_window == nullptr) {
-    return;  // no selection or no list window — the band stays blank
+    return;  // no selection or no list window — the canvas stays empty
   }
   const int selected_index = selected_file_index(*set.list_window);
-  if (selected_index < 0 || selected_index >= static_cast<int>(set.files.size())) {
-    return;  // out of range — the band stays blank
+  if (selected_index < 0 ||
+      selected_index >= static_cast<int>(set.files.size())) {
+    return;  // out of range — the canvas stays empty
   }
-  const review_file &file = set.files[static_cast<std::size_t>(selected_index)];
+  review_file &file = set.files[static_cast<std::size_t>(selected_index)];
 
   // The main window is the SECOND window created (the split's second half).
   // Track its pointer from build_review_layout (the WM does not expose
@@ -1167,12 +1160,7 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
     return;  // closed by its button — the pane is gone
   }
 
-  const int band_rows = main_window->viewport_height();
-  if (band_rows <= 0) {
-    return;  // minimized: the band collapsed to its title line
-  }
-  terminal.clear_region(main_window->x, main_window->y + 1,
-                        main_window->viewport_width(), band_rows);
+  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
 
   // The aligned display sequence: context / removed ('-') / added ('+')
   // rows interleaved — removed lines are shown inline now (the red/green
@@ -1263,71 +1251,65 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
     }
   }
 
-  // The band's logical rows are now DISPLAY rows: refresh the owner-data
-  // extents so the scroll bounds match what is painted, and clamp a stale
-  // offset carried over from a previously selected (longer) file.
+  // The canvas is content-sized: one row per display row, columns
+  // [gutter][text]. set_content_size keeps the extent and the canvas in
+  // lockstep (the WM's move bounds and scrollbar necessity read the
+  // extent); the old manual extent writes + offset clamp go away — a
+  // stale scroll offset from a previously selected (longer) file is
+  // clamped by the WM's own per-pass logic now... actually no: the WM
+  // clamps against the CURRENT extent every pass, so a shrink is handled
+  // there. The app draws; the WM bounds.
   int longest_row = 0;
   for (const diff_row &row : rows) {
     longest_row = std::max(longest_row, static_cast<int>(row.text.size()));
   }
-  main_window->content_height = static_cast<int>(rows.size());
-  main_window->content_width = longest_row;
-  const int max_first_row =
-      std::max(1, static_cast<int>(rows.size()) - band_rows + 1);
-  if (main_window->first_visible_row > max_first_row) {
-    main_window->first_visible_row = max_first_row;
-  }
+  main_window->set_content_size(gutter + longest_row,
+                                static_cast<int>(rows.size()));
+  main_window->canvas.set_bg_color(scheme.background_colour);
+  main_window->canvas.set_fg_color(scheme.text_colour);
+  main_window->canvas.clear_text_attributes();
+  main_window->canvas.clear();
+  set.drawn_selection_index = selected_index;
 
-  // Horizontal scroll offset: constant across the band's rows (the
-  // text_viewer pattern), applied per row in the draw walk below. The
-  // overview bar reserves its columns at the right edge, so text never
-  // draws under it.
-  const std::size_t column_offset =
-      static_cast<std::size_t>(main_window->first_visible_column - 1);
-  const int width = main_window->viewport_width() - gutter - OVERVIEW_BAR_WIDTH;
-
-  for (int row_in_band = 0;
-       row_in_band < band_rows && row_in_band < static_cast<int>(rows.size());
-       ++row_in_band) {
-    const int display_row = main_window->first_visible_row + row_in_band - 1;
-    if (display_row >= static_cast<int>(rows.size())) {
-      break;  // past the end: the clear already blanked the rest
-    }
+  // Every display row draws at its content row — no scroll offset in the
+  // app (the blit's source rectangle is the offset), no band-width limit
+  // (the canvas clips, and the overview bar paints opaquely over the
+  // viewport's right edge in paint_pane_chrome).
+  for (int display_row = 0; display_row < static_cast<int>(rows.size());
+       ++display_row) {
     const diff_row &row = rows[static_cast<std::size_t>(display_row)];
 
     // Row background by kind: red for removed, green for added/changed,
     // scheme background for context. Foreground stays the scheme's text
     // colour — readable on all three tints in both scheme families.
     if (row.kind == '-') {
-      terminal.set_bg_color(colors.removed_bg);
+      main_window->canvas.set_bg_color(colors.removed_bg);
     } else if (row.kind == '+') {
-      terminal.set_bg_color(colors.added_bg);
+      main_window->canvas.set_bg_color(colors.added_bg);
     } else {
-      terminal.set_bg_color(scheme.background_colour);
+      main_window->canvas.set_bg_color(scheme.background_colour);
     }
-    terminal.set_fg_color(scheme.text_colour);
+    main_window->canvas.set_fg_color(scheme.text_colour);
 
     // The gutter: the AFTER line number for context/added rows, blank for
     // removed rows (they have no position in the after file). TEDI's GREY
     // number + space separator.
     if (gutter > 0) {
-      terminal.set_fg_color(LINE_NUMBER_GREY);
+      main_window->canvas.set_fg_color(LINE_NUMBER_GREY);
       const std::string number =
           row.after_number > 0
               ? pad_left(row.after_number, gutter - 1) + " "
               : std::string(static_cast<std::size_t>(gutter), ' ');
-      terminal.draw_text(main_window->x, main_window->y + 1 + row_in_band,
-                         number);
+      main_window->canvas.draw_text(0, display_row, number);
     }
 
     // The row text: default colour, switched to LSP token colours where
     // tokens overlap (removed rows carry no after-side tokens). Tokens
-    // arrive in order; the walk starts at the horizontal offset and stops
-    // at the viewport width.
+    // arrive in order; the walk covers the whole line — the canvas clips
+    // what the viewport does not show.
     const int token_line = (row.kind == '-') ? -1 : row.after_number - 1;
-    std::size_t pos = column_offset;  // absolute column at the draw head
-    int drawn = 0;                    // cells drawn from the offset
-    while (drawn < width && pos < row.text.size()) {
+    std::size_t pos = 0;
+    while (pos < row.text.size()) {
       const fkcpp::lsp::SemanticToken *hit = nullptr;
       if (token_line >= 0) {
         for (const fkcpp::lsp::SemanticToken &token : *tokens_ptr) {
@@ -1338,7 +1320,7 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
           }
         }
       }
-      int segment = width - drawn;
+      int segment = static_cast<int>(row.text.size() - pos);
       uint32_t fg = scheme.text_colour;
       if (hit != nullptr && hit->start_char > static_cast<int>(pos)) {
         // Default-coloured gap before the token.
@@ -1352,24 +1334,21 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
           fg = type_colors[static_cast<std::size_t>(hit->token_type)];
         }
       }
-      segment = std::min(segment, static_cast<int>(row.text.size() - pos));
       if (segment <= 0) {
         break;  // no progress — stop (defensive against odd token data)
       }
-      terminal.set_fg_color(fg);
-      terminal.draw_text(
-          main_window->x + gutter + drawn, main_window->y + 1 + row_in_band,
+      main_window->canvas.set_fg_color(fg);
+      main_window->canvas.draw_text(
+          gutter + static_cast<int>(pos), display_row,
           row.text.substr(pos, static_cast<std::size_t>(segment)));
-      drawn += segment;
       pos += static_cast<std::size_t>(segment);
     }
 
     // Lexical accents on top: keywords BOLD, comments ITALIC — only where
     // no LSP token covers the span (the server wins what it tokenises),
     // and only for after-side rows ('-' shows removed content, left plain
-    // — the red tint carries it). Clipped to the visible window like the
-    // text pass. Attributes reset per span; the row-end reset below makes
-    // the final state uniform.
+    // — the red tint carries it). Attributes reset per span; the row-end
+    // reset below makes the final state uniform.
     if (row.kind != '-' && row.after_number > 0 && lexical_ptr != nullptr) {
       const int file_line = row.after_number - 1;
       if (file_line >= 0 &&
@@ -1380,132 +1359,190 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
                                      file_line, span.start, span.length)) {
             continue;  // an LSP token covers it — the server wins
           }
-          const int from =
-              std::max(span.start, static_cast<int>(column_offset));
-          const int to = std::min(span.start + span.length,
-                                  static_cast<int>(column_offset) + width);
-          if (from >= to || from >= static_cast<int>(row.text.size())) {
-            continue;  // entirely outside the visible window
+          if (span.start >= static_cast<int>(row.text.size())) {
+            continue;  // entirely past the line's end
           }
-          terminal.set_fg_color(span.is_comment ? theme.comment
-                                                : theme.keyword);
-          terminal.set_text_attributes(span.is_comment
-                                           ? term::text_attribute::ITALIC
-                                           : term::text_attribute::BOLD);
-          terminal.draw_text(
-              main_window->x + gutter +
-                  (from - static_cast<int>(column_offset)),
-              main_window->y + 1 + row_in_band,
-              row.text.substr(static_cast<std::size_t>(from),
-                              static_cast<std::size_t>(to - from)));
-          terminal.clear_text_attributes();
-          terminal.set_fg_color(scheme.text_colour);
+          const int length = std::min(
+              span.length, static_cast<int>(row.text.size()) - span.start);
+          main_window->canvas.set_fg_color(span.is_comment ? theme.comment
+                                                           : theme.keyword);
+          main_window->canvas.set_text_attributes(
+              span.is_comment ? term::text_attribute::ITALIC
+                              : term::text_attribute::BOLD);
+          main_window->canvas.draw_text(
+              gutter + span.start, display_row,
+              row.text.substr(static_cast<std::size_t>(span.start),
+                              static_cast<std::size_t>(length)));
+          main_window->canvas.clear_text_attributes();
+          main_window->canvas.set_fg_color(scheme.text_colour);
         }
       }
     }
 
     // Reset colours after the row.
+    main_window->canvas.set_bg_color(scheme.background_colour);
+    main_window->canvas.set_fg_color(scheme.text_colour);
+    main_window->canvas.clear_text_attributes();
+  }
+}
+
+void paint_pane_chrome(fkcpp::term::Terminal &terminal,
+                       const fkcpp::wm::WindowManager &wm, review_set &set) {
+  // The viewport-pinned chrome the content canvases cannot carry — both
+  // pieces reference the band's RIGHT EDGE, which moves with scrollbars
+  // and resizes, so they paint app-side AFTER the WM's blit (the blit
+  // would overwrite canvas cells at those columns) and ride update_screen's
+  // second Terminal::update() diff in the same frame — identical content
+  // erased by the band clear and repainted here, one write burst.
+  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
+
+  // The pane separator (settled 2026-12-26): a light vertical rule down
+  // the list band's right-edge column, so the file list and the main
+  // content read as distinct regions. Content rows only — the WM title
+  // bars above carry their own tints. App-side by choice: the WM's band
+  // layout and its geometry pins are a settled layer; a divider there is
+  // a library conversation (recorded as an improvement idea).
+  fkcpp::wm::Window *list_window = set.list_window;
+  if (list_window != nullptr &&
+      list_window->size_state != fkcpp::wm::window_size_state::MINIMIZED) {
+    const int band_rows = list_window->viewport_height();
+    const int separator_column =
+        list_window->x + list_window->viewport_width() - 1;
     terminal.set_bg_color(scheme.background_colour);
     terminal.set_fg_color(scheme.text_colour);
     terminal.clear_text_attributes();
+    for (int row = 0; row < band_rows; ++row) {
+      terminal.draw_text(separator_column, list_window->y + 1 + row,
+                         std::u32string(1, U'\u2502'));  // │
+    }
   }
 
   // The change-overview bar (tkdiff-style): every display row maps into
-  // one of `band_rows` cells — 1:1 top-aligned when the file fits the
-  // viewport, proportionally compressed when it does not. Cells draw as
-  // half-block GLYPHS in the diff tints (foreground colour): full blocks
-  // for solid regions, upper/lower halves where a region enters or leaves
-  // a cell — change boundaries taper instead of stepping. Added wins the
-  // colour when both kinds touch a cell; context cells stay invisible, so
-  // the track IS the changes. Position stays the WM scrollbar's job —
-  // this bar answers "where and how densely do changes sit", not "where
-  // am I".
+  // one of the band's rows as bar cells — 1:1 top-aligned when the file
+  // fits the viewport, proportionally compressed when it does not. Cells
+  // draw as half-block GLYPHS in the diff tints (foreground colour): full
+  // blocks for solid regions, upper/lower halves where a region enters or
+  // leaves a cell — change boundaries taper instead of stepping. Added
+  // wins the colour when both kinds touch a cell; context cells stay
+  // blank, so the track IS the changes. Position stays the WM scrollbar's
+  // job — this bar answers "where and how densely do changes sit", not
+  // "where am I". The track paints OPAQUELY (scheme background) over the
+  // bar columns: the content canvas now spans the full width, so the bar
+  // must cover what scrolls under it — the settled look keeps its blank
+  // track with glyphs marking the changes.
+  fkcpp::wm::Window *main_window = set.main_window;
+  if (set.files.empty() || set.list_window == nullptr ||
+      main_window == nullptr ||
+      main_window->size_state == fkcpp::wm::window_size_state::MINIMIZED) {
+    return;
+  }
+  const int selected_index = selected_file_index(*set.list_window);
+  if (selected_index < 0 ||
+      selected_index >= static_cast<int>(set.files.size())) {
+    return;
+  }
+  const review_file &file = set.files[static_cast<std::size_t>(selected_index)];
+  const std::vector<diff_row> rows =
+      compute_display_rows(file.before_lines, file.lines);
+  const int band_rows = main_window->viewport_height();
   const int row_count = static_cast<int>(rows.size());
-  if (row_count > 0 && band_rows > 0) {
-    // Per-cell accumulation in bar coordinates: display row r occupies
-    // [r*B/R, (r+1)*B/R); a changed row contributes its overlap length
-    // and overlap centre to the cell(s) it touches. Coverage decides the
-    // glyph (>= 3/4 full, else the half whose side holds the mass).
-    std::vector<double> coverage(static_cast<std::size_t>(band_rows), 0.0);
-    std::vector<double> center(static_cast<std::size_t>(band_rows), 0.0);
-    std::vector<char> cell_kind(static_cast<std::size_t>(band_rows), ' ');
-    if (row_count <= band_rows) {
-      // Fits: exact 1:1 mapping — row r owns cell r, fully covered. The
-      // bar cells then align with the text rows above them (a stretched
-      // fractional map would desynchronise the two).
-      for (int r = 0; r < row_count; ++r) {
-        const char kind = rows[static_cast<std::size_t>(r)].kind;
-        if (kind == ' ') {
-          continue;
-        }
-        std::size_t idx = static_cast<std::size_t>(r);
-        coverage[idx] = 1.0;
-        center[idx] = 0.5;
-        cell_kind[idx] = kind;
-      }
-    } else {
-      // Compressed: the fractional overlap walk below.
-      for (int r = 0; r < row_count; ++r) {
-        const char kind = rows[static_cast<std::size_t>(r)].kind;
-        if (kind == ' ') {
-          continue;
-        }
-        // The row's bar-space interval, in fixed-point units of 1/64 cell.
-        const long long lo =
-            static_cast<long long>(r) * band_rows * 64 / row_count;
-        const long long hi =
-            static_cast<long long>(r + 1) * band_rows * 64 / row_count;
-        for (long long cell_base = (lo / 64) * 64; cell_base < hi;
-             cell_base += 64) {
-          const int cell = static_cast<int>(cell_base / 64);
-          if (cell >= band_rows) {
-            break;
-          }
-          // Overlap of [lo, hi) with this cell's [cell_base, cell_base+64).
-          const long long overlap =
-              std::min(hi, cell_base + 64) - std::max(lo, cell_base);
-          if (overlap <= 0) {
-            continue;
-          }
-          // Overlap centre within the cell, in cell fractions.
-          const long long o_lo = std::max(lo, cell_base) - cell_base;
-          const long long o_hi = std::min(hi, cell_base + 64) - cell_base;
-          const double part = static_cast<double>(overlap) / 64.0;
-          const double centre =
-              (static_cast<double>(o_lo) + static_cast<double>(o_hi)) / 2.0 /
-              64.0;
-          std::size_t idx = static_cast<std::size_t>(cell);
-          // Running weighted centre: fold this row's mass into the cell's.
-          center[idx] = (center[idx] * (coverage[idx]) + centre * part) /
-                        (coverage[idx] + part);
-          coverage[idx] += part;
-          if (cell_kind[idx] != '+') {
-            cell_kind[idx] = kind;  // added wins
-          }
-        }
-      }
-    }
-    const int bar_x =
-        main_window->x + main_window->viewport_width() - OVERVIEW_BAR_WIDTH;
-    for (int b = 0; b < band_rows; ++b) {
-      std::size_t idx = static_cast<std::size_t>(b);
-      if (cell_kind[idx] == ' ') {
+  if (row_count <= 0 || band_rows <= 0) {
+    return;
+  }
+
+  // Per-cell accumulation in bar coordinates: display row r occupies
+  // [r*B/R, (r+1)*B/R); a changed row contributes its overlap length and
+  // overlap centre to the cell(s) it touches. Coverage decides the glyph
+  // (>= 3/4 full, else the half whose side holds the mass).
+  std::vector<double> coverage(static_cast<std::size_t>(band_rows), 0.0);
+  std::vector<double> center(static_cast<std::size_t>(band_rows), 0.0);
+  std::vector<char> cell_kind(static_cast<std::size_t>(band_rows), ' ');
+  if (row_count <= band_rows) {
+    // Fits: exact 1:1 mapping — row r owns cell r, fully covered. The bar
+    // cells then align with the text rows beside them.
+    for (int r = 0; r < row_count; ++r) {
+      const char kind = rows[static_cast<std::size_t>(r)].kind;
+      if (kind == ' ') {
         continue;
       }
-      char32_t glyph = BAR_FULL_BLOCK;
-      if (coverage[idx] < 0.75) {
-        glyph = (center[idx] < 0.5) ? BAR_UPPER_HALF : BAR_LOWER_HALF;
-      }
-      // Glyphs take the FOREGROUND colour (the diff tint), unlike the
-      // old tinted-space rendering — reset to the scheme after.
-      terminal.set_fg_color(cell_kind[idx] == '+' ? colors.added_bg
-                                                  : colors.removed_bg);
-      terminal.draw_text(
-          bar_x, main_window->y + 1 + b,
-          std::u32string(static_cast<std::size_t>(OVERVIEW_BAR_WIDTH), glyph));
+      std::size_t idx = static_cast<std::size_t>(r);
+      coverage[idx] = 1.0;
+      center[idx] = 0.5;
+      cell_kind[idx] = kind;
     }
-    terminal.set_fg_color(scheme.text_colour);
+  } else {
+    // Compressed: the fractional overlap walk below.
+    for (int r = 0; r < row_count; ++r) {
+      const char kind = rows[static_cast<std::size_t>(r)].kind;
+      if (kind == ' ') {
+        continue;
+      }
+      // The row's bar-space interval, in fixed-point units of 1/64 cell.
+      const long long lo =
+          static_cast<long long>(r) * band_rows * 64 / row_count;
+      const long long hi =
+          static_cast<long long>(r + 1) * band_rows * 64 / row_count;
+      for (long long cell_base = (lo / 64) * 64; cell_base < hi;
+           cell_base += 64) {
+        const int cell = static_cast<int>(cell_base / 64);
+        if (cell >= band_rows) {
+          break;
+        }
+        // Overlap of [lo, hi) with this cell's [cell_base, cell_base+64).
+        const long long overlap =
+            std::min(hi, cell_base + 64) - std::max(lo, cell_base);
+        if (overlap <= 0) {
+          continue;
+        }
+        // Overlap centre within the cell, in cell fractions.
+        const long long o_lo = std::max(lo, cell_base) - cell_base;
+        const long long o_hi = std::min(hi, cell_base + 64) - cell_base;
+        const double part = static_cast<double>(overlap) / 64.0;
+        const double centre =
+            (static_cast<double>(o_lo) + static_cast<double>(o_hi)) / 2.0 /
+            64.0;
+        std::size_t idx = static_cast<std::size_t>(cell);
+        // Running weighted centre: fold this row's mass into the cell's.
+        center[idx] = (center[idx] * (coverage[idx]) + centre * part) /
+                      (coverage[idx] + part);
+        coverage[idx] += part;
+        if (cell_kind[idx] != '+') {
+          cell_kind[idx] = kind;  // added wins
+        }
+      }
+    }
   }
+
+  const diff_colors colors = diff_colors_for(scheme);
+  const int bar_x =
+      main_window->x + main_window->viewport_width() - OVERVIEW_BAR_WIDTH;
+  // The opaque track: scheme background over the bar columns, all band
+  // rows — covering whatever content scrolls under it.
+  terminal.set_bg_color(scheme.background_colour);
+  terminal.set_fg_color(scheme.text_colour);
+  terminal.clear_text_attributes();
+  for (int row = 0; row < band_rows; ++row) {
+    terminal.draw_text(
+        bar_x, main_window->y + 1 + row,
+        std::string(static_cast<std::size_t>(OVERVIEW_BAR_WIDTH), ' '));
+  }
+  // The glyphs on top (foreground = the diff tint).
+  for (int b = 0; b < band_rows; ++b) {
+    std::size_t idx = static_cast<std::size_t>(b);
+    if (cell_kind[idx] == ' ') {
+      continue;
+    }
+    char32_t glyph = BAR_FULL_BLOCK;
+    if (coverage[idx] < 0.75) {
+      glyph = (center[idx] < 0.5) ? BAR_UPPER_HALF : BAR_LOWER_HALF;
+    }
+    terminal.set_fg_color(cell_kind[idx] == '+' ? colors.added_bg
+                                                : colors.removed_bg);
+    terminal.draw_text(
+        bar_x, main_window->y + 1 + b,
+        std::u32string(static_cast<std::size_t>(OVERVIEW_BAR_WIDTH), glyph));
+  }
+  terminal.set_fg_color(scheme.text_colour);
 }
 
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
@@ -1515,14 +1552,8 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                         [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu(
       "Review",
-      {{"Next change (n)",
-        [&set] {
-          jump_selected_file_to_diff(set, 1);
-        }},
-       {"Previous change (p)",
-        [&set] {
-          jump_selected_file_to_diff(set, -1);
-        }},
+      {{"Next change (n)", [&set] { jump_selected_file_to_diff(set, 1); }},
+       {"Previous change (p)", [&set] { jump_selected_file_to_diff(set, -1); }},
        {"Mark seen (o)",
         [&wm, &set] {
           const int selected_index = selected_file_index(*set.list_window);
@@ -1531,6 +1562,7 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::SEEN;
             save_review_state(set);
+            draw_file_list_into_canvas(wm, set);  // the label lives in the row
           }
         }},
        {"Mark ok (s)",
@@ -1541,6 +1573,7 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::OK;
             save_review_state(set);
+            draw_file_list_into_canvas(wm, set);  // the label lives in the row
           }
         }},
        {"Mark needs-changes (c)", [&wm, &set] {
@@ -1550,6 +1583,7 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::NEEDS_CHANGES;
             save_review_state(set);
+            draw_file_list_into_canvas(wm, set);  // the label lives in the row
           }
         }}});
   wm.add_menu("Help", {{"About", [&wm] {
@@ -1564,15 +1598,39 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
 
 void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
                    fkcpp::wm::WindowManager &wm, review_set &set) {
-  // Paint the bands from the current state, then let the WM's update —
-  // the paint pass AND the diff emitter: it paints title bars, menu bar,
-  // buttons, messages and dialogs into the Canvas over the app's band
-  // paints, then returns the Terminal's escape diff of everything. One
-  // call, one write; an empty diff means nothing changed (TEDI's
-  // update_terminal shape).
-  paint_file_list(terminal, wm, set);
-  paint_main_content(terminal, wm, set);
+  // The canvas redraw hooks (window-canvas concept Step 2): the canvases
+  // are drawn on CONTENT change only — everything else between passes is
+  // static. Selection moves (the cursor IS the selection) redraw the main
+  // canvas and move the list highlight; a band-geometry change redraws
+  // the list (its ellipsis clip width derives from the viewport). Verdict
+  // changes redraw the list where they happen (the label lives in the
+  // row text). The WM's update then clears + blits + paints chrome and
+  // returns the diff.
+  const int selected_index =
+      set.list_window != nullptr ? selected_file_index(*set.list_window) : -1;
+  if (selected_index != set.drawn_selection_index) {
+    draw_main_content_into_canvas(wm, set);  // updates drawn_selection_index
+    draw_file_list_into_canvas(wm, set);     // the highlight moved
+  }
+  if (set.list_window != nullptr &&
+      set.list_window->viewport_width() != set.drawn_list_band_width) {
+    draw_file_list_into_canvas(wm, set);
+  }
+
   std::string output = wm.update();
+
+  // The viewport-pinned chrome (separator rule + overview bar) paints
+  // AFTER the blit — it references the band's right edge, which the blit
+  // would otherwise overwrite at those columns. The second Terminal::
+  // update() diffs the chrome cells into the SAME frame: the pass's first
+  // diff carries the band clear's erase of those columns, this one their
+  // repaint — identical content, one write burst, no visible flicker.
+  // (Idle costs nothing: update_screen runs per event batch only. The
+  // churn is a few columns × band rows per active pass — strictly less
+  // than the old model's full per-pass band redraw.)
+  paint_pane_chrome(terminal, wm, set);
+  output += terminal.update();
+
   if (!output.empty()) {
     io.write(output);
   }
@@ -1606,6 +1664,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::SEEN;
             save_review_state(set);
+            draw_file_list_into_canvas(wm, set);  // the label lives in the row
           }
         } else if (key_event->code == 's') {
           const int selected_index = selected_file_index(*set.list_window);
@@ -1614,6 +1673,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::OK;
             save_review_state(set);
+            draw_file_list_into_canvas(wm, set);  // the label lives in the row
           }
         } else if (key_event->code == 'c') {
           // Needs-changes verdict — the key moved from 'n' when 'n'
@@ -1624,6 +1684,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::NEEDS_CHANGES;
             save_review_state(set);
+            draw_file_list_into_canvas(wm, set);  // the label lives in the row
           }
         } else if (key_event->code == 'n' || key_event->code == 'p') {
           // Next / previous change block in the selected file.
