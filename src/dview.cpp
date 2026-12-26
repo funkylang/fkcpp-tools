@@ -47,6 +47,14 @@ int compute_list_pane_width(int terminal_width) {
   return std::clamp(quarter, 15, 30);
 }
 
+// The change-overview bar (tkdiff-style): a thin strip at the right edge
+// of the main pane where changed regions show as coloured blocks — one
+// block per change location across the WHOLE file, so density and position
+// of changes are visible at a glance even when scrolled away. Context
+// stays invisible (the track is the changes, not the file). Two columns:
+// a block reads as a mark rather than a tick.
+constexpr int OVERVIEW_BAR_WIDTH = 2;
+
 // Color theme for semantic tokens. Maps LEGEND NAMES (the server's type
 // vocabulary — indices are server-specific) to terminal colors; names not
 // listed here stay the scheme's text colour.
@@ -76,7 +84,8 @@ diff_colors diff_colors_for(const fkcpp::wm::colour_scheme &scheme) {
 }
 
 // Per-file review verdicts — the state the sidecar store persists. The
-// cycle is none -> seen -> ok -> needs-changes -> none (keys o/s/n).
+// cycle is none -> seen -> ok -> needs-changes -> none (keys o/s/c;
+// 'n'/'p' walk the change blocks — settled 2026-12-25).
 enum class verdict { NONE, SEEN, OK, NEEDS_CHANGES };
 
 const char *verdict_label(verdict value) {
@@ -121,6 +130,11 @@ struct review_set {
       lsp_client;  // LSP client for semantic tokens
   std::map<std::string, std::vector<fkcpp::lsp::SemanticToken>>
       token_cache;  // file path -> tokens
+  // The n/p walk state: the display row of the last change block jumped
+  // to, per file path. View-top alone loses track when a jump clamps at
+  // max scroll (the landed block sits BELOW the view top), so retracing
+  // needs memory of where the walk actually is.
+  std::map<std::string, int> diff_walk_state;
 };
 
 // ---------------------------------------------------------------------------
@@ -158,6 +172,29 @@ struct diff_row {
 std::vector<diff_row> compute_display_rows(
     const std::vector<std::string> &before,
     const std::vector<std::string> &after);
+
+// Start rows (0-based display-row indices) of the change blocks: runs of
+// consecutive non-context rows. One block per contiguous group — a mixed
+// -/+ replace is ONE location (the patch convention), which is what n/p
+// walk through.
+std::vector<int> diff_block_starts(const std::vector<diff_row> &rows);
+
+// Scroll the main window so the change block after/before `from_row`
+// (0-based display row) sits at the top of the view, clamped into the
+// valid range. direction +1 = next block, -1 = previous block; no blocks
+// or nothing to move = unchanged. Returns the landed block's start row
+// (-1 when nothing moved) so the caller can remember it for retracing.
+int jump_to_diff(fkcpp::wm::Window *main_window,
+                 const std::vector<diff_row> &rows, int from_row,
+                 int direction);
+
+// The event-loop/menu entry point: recompute the SELECTED file's display
+// rows and jump +1 (next) / -1 (previous) change block. The walk state
+// (review_set::diff_walk_state) makes repeated keys retrace the blocks
+// actually visited, even when clamping hid them below the view top. No
+// selection or no main window = no-op.
+void jump_selected_file_to_diff(review_set &set, int selected_index,
+                                int direction);
 
 int line_number_gutter_width(const review_file &file);
 
@@ -570,6 +607,96 @@ std::vector<diff_row> compute_display_rows(
   return rows;
 }
 
+std::vector<int> diff_block_starts(const std::vector<diff_row> &rows) {
+  // A block starts at every non-context row whose predecessor is context
+  // (or the file start): contiguous '-'/'+' runs collapse into ONE entry.
+  std::vector<int> starts;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    if (rows[i].kind == ' ') {
+      continue;
+    }
+    if (i == 0 || rows[i - 1].kind == ' ') {
+      starts.push_back(static_cast<int>(i));
+    }
+  }
+  return starts;
+}
+
+int jump_to_diff(fkcpp::wm::Window *main_window,
+                 const std::vector<diff_row> &rows, int from_row,
+                 int direction) {
+  // from_row is the CURRENT anchor as a 0-based display-row index.
+  // next: the first block start strictly after it; previous: the last
+  // block start strictly before it — so sitting on a block's top and
+  // pressing the same key again always moves to a DIFFERENT block.
+  const std::vector<int> starts = diff_block_starts(rows);
+  if (starts.empty() || main_window == nullptr) {
+    return -1;
+  }
+  int target = -1;
+  if (direction > 0) {
+    for (const int start : starts) {
+      if (start > from_row) {
+        target = start;
+        break;
+      }
+    }
+  } else {
+    for (int i = static_cast<int>(starts.size()) - 1; i >= 0; --i) {
+      if (starts[static_cast<std::size_t>(i)] < from_row) {
+        target = starts[static_cast<std::size_t>(i)];
+        break;
+      }
+    }
+  }
+  if (target < 0) {
+    return -1;  // no block in that direction: stay put
+  }
+
+  // Block top at the view top, clamped into the valid scroll range (a
+  // block near the file end keeps the viewport full).
+  const int band_rows = main_window->viewport_height();
+  const int max_first_row =
+      std::max(1, static_cast<int>(rows.size()) - std::max(1, band_rows) + 1);
+  main_window->first_visible_row = std::clamp(target + 1, 1, max_first_row);
+  return target;
+}
+
+void jump_selected_file_to_diff(review_set &set, int selected_index,
+                                int direction) {
+  if (selected_index < 0 ||
+      selected_index >= static_cast<int>(set.files.size()) ||
+      set.main_window == nullptr) {
+    return;
+  }
+  const review_file &file = set.files[static_cast<std::size_t>(selected_index)];
+  // The same rows the paint pass computes — deterministic, cheap at
+  // review-set sizes, and free of cache-invalidation concerns.
+  const std::vector<diff_row> rows =
+      compute_display_rows(file.before_lines, file.lines);
+
+  // Walk anchor: the block we last landed on WHEN it is still on screen —
+  // a clamped jump leaves the landed block BELOW the view top, and
+  // retracing from the view top alone would overshoot backwards. Scrolled
+  // away from the walked block? The anchor falls back to the view top:
+  // n/p then mean "next/previous from what I am looking at".
+  const int view_top = set.main_window->first_visible_row - 1;
+  int anchor = view_top;
+  const auto walk_it = set.diff_walk_state.find(file.path);
+  if (walk_it != set.diff_walk_state.end()) {
+    const int walked = walk_it->second;
+    const int band_rows = set.main_window->viewport_height();
+    if (walked >= view_top && walked < view_top + std::max(1, band_rows)) {
+      anchor = walked;
+    }
+  }
+
+  const int landed = jump_to_diff(set.main_window, rows, anchor, direction);
+  if (landed >= 0) {
+    set.diff_walk_state[file.path] = landed;
+  }
+}
+
 int line_number_gutter_width(const review_file &file) {
   // The same geometry as text_viewer: digit width for the line count + one
   // space. Zero when line numbers are disabled (v1: always on for review).
@@ -877,10 +1004,12 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
   }
 
   // Horizontal scroll offset: constant across the band's rows (the
-  // text_viewer pattern), applied per row in the draw walk below.
+  // text_viewer pattern), applied per row in the draw walk below. The
+  // overview bar reserves its columns at the right edge, so text never
+  // draws under it.
   const std::size_t column_offset =
       static_cast<std::size_t>(main_window->first_visible_column - 1);
-  const int width = main_window->viewport_width() - gutter;
+  const int width = main_window->viewport_width() - gutter - OVERVIEW_BAR_WIDTH;
 
   for (int row_in_band = 0;
        row_in_band < band_rows && row_in_band < static_cast<int>(rows.size());
@@ -964,6 +1093,47 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
     terminal.set_bg_color(scheme.background_colour);
     terminal.set_fg_color(scheme.text_colour);
   }
+
+  // The change-overview bar (tkdiff-style): every display row maps into
+  // one of `band_rows` cells — 1:1 top-aligned when the file fits the
+  // viewport, proportionally compressed when it does not. A cell shows
+  // the colour of its changed rows (added wins over removed in a mixed
+  // cell); context cells stay invisible, so the track IS the changes.
+  // Position stays the WM scrollbar's job — this bar answers "where and
+  // how densely do changes sit", not "where am I".
+  const int row_count = static_cast<int>(rows.size());
+  if (row_count > 0 && band_rows > 0) {
+    std::vector<char> cell_kind(static_cast<std::size_t>(band_rows), ' ');
+    for (int r = 0; r < row_count; ++r) {
+      if (rows[static_cast<std::size_t>(r)].kind == ' ') {
+        continue;
+      }
+      int cell = (row_count <= band_rows)
+                     ? r  // fits: exact per-row ticks, top-aligned
+                     : static_cast<int>(static_cast<long long>(r) * band_rows /
+                                        row_count);
+      if (cell >= band_rows) {
+        cell = band_rows - 1;
+      }
+      char &kind = cell_kind[static_cast<std::size_t>(cell)];
+      if (kind != '+') {
+        kind = rows[static_cast<std::size_t>(r)].kind;  // added wins
+      }
+    }
+    const int bar_x =
+        main_window->x + main_window->viewport_width() - OVERVIEW_BAR_WIDTH;
+    for (int b = 0; b < band_rows; ++b) {
+      const char kind = cell_kind[static_cast<std::size_t>(b)];
+      if (kind == ' ') {
+        continue;
+      }
+      terminal.set_bg_color(kind == '+' ? colors.added_bg : colors.removed_bg);
+      terminal.draw_text(
+          bar_x, main_window->y + 1 + b,
+          std::string(static_cast<std::size_t>(OVERVIEW_BAR_WIDTH), ' '));
+    }
+    terminal.set_bg_color(scheme.background_colour);
+  }
 }
 
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
@@ -973,7 +1143,15 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
                         [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu(
       "Review",
-      {{"Mark seen (o)",
+      {{"Next change (n)",
+        [&set, &selected_index] {
+          jump_selected_file_to_diff(set, selected_index, 1);
+        }},
+       {"Previous change (p)",
+        [&set, &selected_index] {
+          jump_selected_file_to_diff(set, selected_index, -1);
+        }},
+       {"Mark seen (o)",
         [&set, &selected_index] {
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
@@ -991,7 +1169,7 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
             save_review_state(set);
           }
         }},
-       {"Mark needs-changes (n)", [&set, &selected_index] {
+       {"Mark needs-changes (c)", [&set, &selected_index] {
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1059,13 +1237,19 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
                 verdict::OK;
             save_review_state(set);
           }
-        } else if (key_event->code == 'n') {
+        } else if (key_event->code == 'c') {
+          // Needs-changes verdict — the key moved from 'n' when 'n'
+          // became next-diff (settled 2026-12-25).
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
                 verdict::NEEDS_CHANGES;
             save_review_state(set);
           }
+        } else if (key_event->code == 'n' || key_event->code == 'p') {
+          // Next / previous change block in the selected file.
+          jump_selected_file_to_diff(set, selected_index,
+                                     key_event->code == 'n' ? 1 : -1);
         } else if (key_event->code == term::KC::CURSOR_UP) {
           if (selected_index > 0) {
             --selected_index;
