@@ -1045,10 +1045,16 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
     const review_file &file = set.files[static_cast<std::size_t>(row)];
     const int canvas_y = list_window->y + 1 + row;
 
-    // Selection highlight: reverse video for the selected row.
+    // Selection highlight: reverse video across the band width (minus the
+    // separator column at the right edge, so the rule stays unbroken).
+    const int text_width = list_window->viewport_width() - 2;
     if (row == selected_index) {
       terminal.set_bg_color(scheme.text_colour);
       terminal.set_fg_color(scheme.background_colour);
+      terminal.draw_text(list_window->x, canvas_y,
+                         std::string(static_cast<std::size_t>(std::max(
+                                         0, list_window->viewport_width() - 1)),
+                                     ' '));
     } else {
       terminal.set_bg_color(scheme.background_colour);
       terminal.set_fg_color(scheme.text_colour);
@@ -1060,11 +1066,39 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
     if (label[0] != '\0') {
       row_text += " [" + std::string(label) + "]";
     }
-    terminal.draw_text(list_window->x + 1, canvas_y, row_text);
+    // Clip to the band: text starts at x+1 and must not reach the
+    // separator column — long paths end in an ellipsis instead of
+    // bleeding into the main pane (the unclipped draw_text was a real
+    // overflow: the Canvas clips at the screen edge, not the band edge).
+    if (text_width >= 1) {
+      if (row_text.size() > static_cast<std::size_t>(text_width)) {
+        row_text =
+            row_text.substr(0, static_cast<std::size_t>(text_width - 1)) +
+            "\u2026";
+      }
+      terminal.draw_text(list_window->x + 1, canvas_y, row_text);
+    }
 
     // Reset colours after the row.
     terminal.set_bg_color(scheme.background_colour);
     terminal.set_fg_color(scheme.text_colour);
+  }
+
+  // The pane separator (settled 2026-12-26): a light vertical rule down
+  // the list band's right-edge column, so the file list and the main
+  // content read as distinct regions. Content rows only — the WM title
+  // bars above carry their own tints, and the selection highlight stops
+  // one column short so the rule stays unbroken. App-side by choice: the
+  // WM's band layout and its geometry pins are a settled layer; a divider
+  // there is a library conversation (recorded as an improvement idea),
+  // not tonight's accent.
+  const int separator_column =
+      list_window->x + list_window->viewport_width() - 1;
+  terminal.set_bg_color(scheme.background_colour);
+  terminal.set_fg_color(scheme.text_colour);
+  for (int row = 0; row < band_rows; ++row) {
+    terminal.draw_text(separator_column, list_window->y + 1 + row,
+                       std::u32string(1, U'\u2502'));  // │
   }
 }
 
