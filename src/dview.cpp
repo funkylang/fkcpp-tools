@@ -52,8 +52,15 @@ int compute_list_pane_width(int terminal_width) {
 // block per change location across the WHOLE file, so density and position
 // of changes are visible at a glance even when scrolled away. Context
 // stays invisible (the track is the changes, not the file). Two columns:
-// a block reads as a mark rather than a tick.
+// a block reads as a mark rather than a tick. The blocks are GLYPHS in
+// the diff tints (foreground colour — like the WM slider's glyph rows),
+// drawn from the half-block family settled 2026-12-26: full blocks for
+// solid regions, upper/lower halves where a region enters or leaves a
+// cell, so change boundaries taper instead of stepping.
 constexpr int OVERVIEW_BAR_WIDTH = 2;
+constexpr char32_t BAR_FULL_BLOCK = U'\u2588';  // █
+constexpr char32_t BAR_UPPER_HALF = U'\u2580';  // ▀
+constexpr char32_t BAR_LOWER_HALF = U'\u2584';  // ▄
 
 // Color theme for semantic tokens. Maps LEGEND NAMES (the server's type
 // vocabulary — indices are server-specific) to terminal colors; names not
@@ -1096,43 +1103,99 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
 
   // The change-overview bar (tkdiff-style): every display row maps into
   // one of `band_rows` cells — 1:1 top-aligned when the file fits the
-  // viewport, proportionally compressed when it does not. A cell shows
-  // the colour of its changed rows (added wins over removed in a mixed
-  // cell); context cells stay invisible, so the track IS the changes.
-  // Position stays the WM scrollbar's job — this bar answers "where and
-  // how densely do changes sit", not "where am I".
+  // viewport, proportionally compressed when it does not. Cells draw as
+  // half-block GLYPHS in the diff tints (foreground colour): full blocks
+  // for solid regions, upper/lower halves where a region enters or leaves
+  // a cell — change boundaries taper instead of stepping. Added wins the
+  // colour when both kinds touch a cell; context cells stay invisible, so
+  // the track IS the changes. Position stays the WM scrollbar's job —
+  // this bar answers "where and how densely do changes sit", not "where
+  // am I".
   const int row_count = static_cast<int>(rows.size());
   if (row_count > 0 && band_rows > 0) {
+    // Per-cell accumulation in bar coordinates: display row r occupies
+    // [r*B/R, (r+1)*B/R); a changed row contributes its overlap length
+    // and overlap centre to the cell(s) it touches. Coverage decides the
+    // glyph (>= 3/4 full, else the half whose side holds the mass).
+    std::vector<double> coverage(static_cast<std::size_t>(band_rows), 0.0);
+    std::vector<double> center(static_cast<std::size_t>(band_rows), 0.0);
     std::vector<char> cell_kind(static_cast<std::size_t>(band_rows), ' ');
-    for (int r = 0; r < row_count; ++r) {
-      if (rows[static_cast<std::size_t>(r)].kind == ' ') {
-        continue;
+    if (row_count <= band_rows) {
+      // Fits: exact 1:1 mapping — row r owns cell r, fully covered. The
+      // bar cells then align with the text rows above them (a stretched
+      // fractional map would desynchronise the two).
+      for (int r = 0; r < row_count; ++r) {
+        const char kind = rows[static_cast<std::size_t>(r)].kind;
+        if (kind == ' ') {
+          continue;
+        }
+        std::size_t idx = static_cast<std::size_t>(r);
+        coverage[idx] = 1.0;
+        center[idx] = 0.5;
+        cell_kind[idx] = kind;
       }
-      int cell = (row_count <= band_rows)
-                     ? r  // fits: exact per-row ticks, top-aligned
-                     : static_cast<int>(static_cast<long long>(r) * band_rows /
-                                        row_count);
-      if (cell >= band_rows) {
-        cell = band_rows - 1;
-      }
-      char &kind = cell_kind[static_cast<std::size_t>(cell)];
-      if (kind != '+') {
-        kind = rows[static_cast<std::size_t>(r)].kind;  // added wins
+    } else {
+      // Compressed: the fractional overlap walk below.
+      for (int r = 0; r < row_count; ++r) {
+        const char kind = rows[static_cast<std::size_t>(r)].kind;
+        if (kind == ' ') {
+          continue;
+        }
+        // The row's bar-space interval, in fixed-point units of 1/64 cell.
+        const long long lo =
+            static_cast<long long>(r) * band_rows * 64 / row_count;
+        const long long hi =
+            static_cast<long long>(r + 1) * band_rows * 64 / row_count;
+        for (long long cell_base = (lo / 64) * 64; cell_base < hi;
+             cell_base += 64) {
+          const int cell = static_cast<int>(cell_base / 64);
+          if (cell >= band_rows) {
+            break;
+          }
+          // Overlap of [lo, hi) with this cell's [cell_base, cell_base+64).
+          const long long overlap =
+              std::min(hi, cell_base + 64) - std::max(lo, cell_base);
+          if (overlap <= 0) {
+            continue;
+          }
+          // Overlap centre within the cell, in cell fractions.
+          const long long o_lo = std::max(lo, cell_base) - cell_base;
+          const long long o_hi = std::min(hi, cell_base + 64) - cell_base;
+          const double part = static_cast<double>(overlap) / 64.0;
+          const double centre =
+              (static_cast<double>(o_lo) + static_cast<double>(o_hi)) / 2.0 /
+              64.0;
+          std::size_t idx = static_cast<std::size_t>(cell);
+          // Running weighted centre: fold this row's mass into the cell's.
+          center[idx] = (center[idx] * (coverage[idx]) + centre * part) /
+                        (coverage[idx] + part);
+          coverage[idx] += part;
+          if (cell_kind[idx] != '+') {
+            cell_kind[idx] = kind;  // added wins
+          }
+        }
       }
     }
     const int bar_x =
         main_window->x + main_window->viewport_width() - OVERVIEW_BAR_WIDTH;
     for (int b = 0; b < band_rows; ++b) {
-      const char kind = cell_kind[static_cast<std::size_t>(b)];
-      if (kind == ' ') {
+      std::size_t idx = static_cast<std::size_t>(b);
+      if (cell_kind[idx] == ' ') {
         continue;
       }
-      terminal.set_bg_color(kind == '+' ? colors.added_bg : colors.removed_bg);
+      char32_t glyph = BAR_FULL_BLOCK;
+      if (coverage[idx] < 0.75) {
+        glyph = (center[idx] < 0.5) ? BAR_UPPER_HALF : BAR_LOWER_HALF;
+      }
+      // Glyphs take the FOREGROUND colour (the diff tint), unlike the
+      // old tinted-space rendering — reset to the scheme after.
+      terminal.set_fg_color(cell_kind[idx] == '+' ? colors.added_bg
+                                                  : colors.removed_bg);
       terminal.draw_text(
           bar_x, main_window->y + 1 + b,
-          std::string(static_cast<std::size_t>(OVERVIEW_BAR_WIDTH), ' '));
+          std::u32string(static_cast<std::size_t>(OVERVIEW_BAR_WIDTH), glyph));
     }
-    terminal.set_bg_color(scheme.background_colour);
+    terminal.set_fg_color(scheme.text_colour);
   }
 }
 
