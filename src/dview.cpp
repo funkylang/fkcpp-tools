@@ -47,7 +47,9 @@ int compute_list_pane_width(int terminal_width) {
   return std::clamp(quarter, 15, 30);
 }
 
-// Color theme for semantic tokens. Maps LSP token types to terminal colors.
+// Color theme for semantic tokens. Maps LEGEND NAMES (the server's type
+// vocabulary — indices are server-specific) to terminal colors; names not
+// listed here stay the scheme's text colour.
 struct semantic_color_theme {
   uint32_t keyword = 0x0000FF;       // blue
   uint32_t string = 0x00AA00;        // green
@@ -55,8 +57,6 @@ struct semantic_color_theme {
   uint32_t number = 0xFF8000;        // orange
   uint32_t type = 0x800080;          // purple
   uint32_t function = 0x008080;      // teal
-  uint32_t variable = 0x000000;      // black (default)
-  uint32_t default_text = 0x000000;  // black
 };
 
 // Diff line colors: removed lines get a red background, added/changed
@@ -821,6 +821,38 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
   const diff_colors colors = diff_colors_for(scheme);
   const int gutter = line_number_gutter_width(file);
 
+  // Resolve semantic-token colours by the SERVER's legend names: type
+  // indices are server-specific (LSP), so a fixed index mapping is wrong
+  // by construction — clangd's index 0 is "variable", not "comment"
+  // (verified against its initialize response). Without a legend the
+  // types are uninterpretable and nothing gets coloured. Unmapped names
+  // stay the scheme's text colour.
+  std::vector<uint32_t> type_colors;
+  if (set.lsp_client) {
+    const std::vector<std::string>& legend =
+        set.lsp_client->token_legend(fkcpp::lsp::detect_language(file.path));
+    for (const std::string& name : legend) {
+      uint32_t color = scheme.text_colour;
+      if (name == "comment") {
+        color = theme.comment;
+      } else if (name == "string") {
+        color = theme.string;
+      } else if (name == "keyword") {
+        color = theme.keyword;
+      } else if (name == "number") {
+        color = theme.number;
+      } else if (name == "type" || name == "class" || name == "interface" ||
+                 name == "enum" || name == "enumMember" ||
+                 name == "typeParameter" || name == "namespace" ||
+                 name == "concept") {
+        color = theme.type;
+      } else if (name == "function" || name == "method") {
+        color = theme.function;
+      }
+      type_colors.push_back(color);
+    }
+  }
+
   // The band's logical rows are now DISPLAY rows: refresh the owner-data
   // extents so the scroll bounds match what is painted, and clamp a stale
   // offset carried over from a previously selected (longer) file.
@@ -904,15 +936,9 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
         segment = std::min(
             segment,
             hit->start_char + hit->length - static_cast<int>(pos));
-        switch (hit->token_type) {
-          case 0: fg = theme.comment; break;   // comment
-          case 1: fg = theme.string; break;    // string
-          case 2: fg = theme.keyword; break;   // keyword
-          case 3: fg = theme.number; break;    // number
-          case 4: fg = theme.type; break;      // type
-          case 5: fg = theme.function; break;  // function
-          case 6: fg = theme.variable; break;  // variable
-          default: fg = scheme.text_colour; break;
+        if (hit->token_type >= 0 &&
+            static_cast<std::size_t>(hit->token_type) < type_colors.size()) {
+          fg = type_colors[static_cast<std::size_t>(hit->token_type)];
         }
       }
       segment = std::min(
