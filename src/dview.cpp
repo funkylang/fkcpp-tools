@@ -48,6 +48,14 @@ int compute_list_pane_width(int terminal_width) {
   return std::clamp(quarter, 15, 30);
 }
 
+// The selection's 0-based index into the review set, derived from the list
+// window's cursor (1-based logical content coordinates, Funky parity). The
+// single read path every consumer uses — the main pane never trusts a
+// stale copy of it. Declared after review_set (below); defined near the
+// paint functions.
+struct review_set;
+int selected_file_index(const fkcpp::wm::Window &list_window);
+
 // The change-overview bar (tkdiff-style): a thin strip at the right edge
 // of the main pane where changed regions show as coloured blocks — one
 // block per change location across the WHOLE file, so density and position
@@ -240,8 +248,7 @@ int jump_to_diff(fkcpp::wm::Window *main_window,
 // (review_set::diff_walk_state) makes repeated keys retrace the blocks
 // actually visited, even when clamping hid them below the view top. No
 // selection or no main window = no-op.
-void jump_selected_file_to_diff(review_set &set, int selected_index,
-                                int direction);
+void jump_selected_file_to_diff(review_set &set, int direction);
 
 int line_number_gutter_width(const review_file &file);
 
@@ -267,35 +274,32 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
                          const fkcpp::term::Terminal &terminal);
 
 // Paint the file-list pane: one row per review-set entry, with verdict
-// markers and selection highlight. The selected row is `selected_index`.
+// markers and selection highlight. The selected row is the list window's
+// cursor (selected_file_index).
 void paint_file_list(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm, const review_set &set,
-                     int selected_index);
+                     const fkcpp::wm::WindowManager &wm, const review_set &set);
 
 // Paint the main pane: the selected file's diff — context lines plain,
 // removed lines on red, added/changed lines on green (the interleaved
 // display rows). After-file line numbers in the gutter; LSP semantic
 // tokens applied as foreground colors where available.
 void paint_main_content(fkcpp::term::Terminal &terminal,
-                        const fkcpp::wm::WindowManager &wm, review_set &set,
-                        int selected_index);
+                        const fkcpp::wm::WindowManager &wm, review_set &set);
 
 // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
-                     review_set &set, int &selected_index);
+                     review_set &set);
 
 // Paint + emit one pass: the app's band paints, then the WM's update (the
 // paint pass AND the diff emitter) writes its escape diff through io.
 void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                   fkcpp::wm::WindowManager &wm, review_set &set,
-                   int selected_index);
+                   fkcpp::wm::WindowManager &wm, review_set &set);
 
 // The event loop: get_events → WM routing → app keys (ctrl-q, verdicts,
 // navigation) → repaint. Never left; errors request termination and keep
 // pumping.
 void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                    fkcpp::wm::WindowManager &wm, review_set &set,
-                    int &selected_index);
+                    fkcpp::wm::WindowManager &wm, review_set &set);
 
 }  // namespace
 
@@ -339,11 +343,10 @@ int main(int argument_count, char **arguments) {
 
   build_review_layout(wm, set, terminal);
 
-  int selected_index = 0;
-  add_dview_menus(io, wm, set, selected_index);
+  add_dview_menus(io, wm, set);
 
-  update_screen(io, terminal, wm, set, selected_index);
-  run_event_loop(io, terminal, wm, set, selected_index);
+  update_screen(io, terminal, wm, set);
+  run_event_loop(io, terminal, wm, set);
 }
 
 namespace {
@@ -709,8 +712,8 @@ int jump_to_diff(fkcpp::wm::Window *main_window,
   return target;
 }
 
-void jump_selected_file_to_diff(review_set &set, int selected_index,
-                                int direction) {
+void jump_selected_file_to_diff(review_set &set, int direction) {
+  const int selected_index = selected_file_index(*set.list_window);
   if (selected_index < 0 ||
       selected_index >= static_cast<int>(set.files.size()) ||
       set.main_window == nullptr) {
@@ -1012,13 +1015,44 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
   // content extent is the number of files (for scrolling).
   list_window.content_height = static_cast<int>(set.files.size());
   list_window.content_width = list_width - 2;  // minus scrollbar slot
+
+  // The list window is a CURSOR WINDOW (TEDI's USE_CURSOR pattern,
+  // editor.fky:2134): cursor_row IS the selection, in the WM's 1-based
+  // logical content coordinates. The WM's move ops already implement the
+  // cursor branch (window_manager.fky's two-branch move_up/move_down), so
+  // arrows navigate the list — when it has focus — and check_contents
+  // scroll-follows the cursor inside update(). dview reads cursor_row back
+  // as the selection index; there is no app-side arrow handling at all.
+  if (!set.files.empty()) {
+    list_window.cursor_row = 1;  // 1-based: first file is at row 1
+  } else {
+    list_window.cursor_row.reset();  // empty list: no cursor
+  }
+
+  // Focus the LIST at startup (settled 2026-12-26): picking a file is the
+  // user's first action in a review tool, and arrows only navigate the
+  // focused window. Creating the list last would also focus it (creation
+  // takes focus, Funky parity), but the main window's construction order
+  // feeds the extents above — an explicit focus call keeps both orders
+  // readable. Clicking either pane moves focus afterwards.
+  wm.focus_window(list_window);
+}
+
+int selected_file_index(const fkcpp::wm::Window &list_window) {
+  // The selection's single read path: derive the 0-based index from the
+  // list window's cursor (1-based logical content coordinates, Funky
+  // parity). A missing cursor (empty list / closed window) = -1.
+  if (!list_window.cursor_row.has_value()) {
+    return -1;
+  }
+  return *list_window.cursor_row - 1;
 }
 
 void paint_file_list(fkcpp::term::Terminal &terminal,
-                     const fkcpp::wm::WindowManager &wm, const review_set &set,
-                     int selected_index) {
+                     const fkcpp::wm::WindowManager &wm, const review_set &set) {
   // Paint the file-list pane: one row per review-set entry, with verdict
-  // markers and selection highlight. The selected row gets a reverse-video
+  // markers and selection highlight. The selected row is the list window's
+  // cursor (selected_file_index). The selection highlight gets a reverse-video
   // background; changed files show a "+" or "D" marker on the left.
   const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
   terminal.set_bg_color(scheme.background_colour);
@@ -1038,6 +1072,8 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
   }
   terminal.clear_region(list_window->x, list_window->y + 1,
                         list_window->viewport_width(), band_rows);
+
+  const int selected_index = selected_file_index(*list_window);
 
   // Draw each file's row. The selection highlight covers the full width.
   for (int row = 0; row < band_rows && row < static_cast<int>(set.files.size());
@@ -1103,21 +1139,23 @@ void paint_file_list(fkcpp::term::Terminal &terminal,
 }
 
 void paint_main_content(fkcpp::term::Terminal &terminal,
-                        const fkcpp::wm::WindowManager &wm, review_set &set,
-                        int selected_index) {
-  // Paint the main pane: the selected file's interleaved diff display —
-  // removed lines on red, added/changed lines on green, context plain.
-  // The tints adapt to the scheme (pale for light, muted darks otherwise);
-  // the foreground stays the scheme's text colour so it reads on all of
-  // them. Semantic tokens from LSP ride as foreground colors.
+                        const fkcpp::wm::WindowManager &wm, review_set &set) {
+  // Paint the main pane: the selected file's diff — context lines plain,
+  // removed lines on red, added/changed lines on green (the interleaved
+  // display rows). The tints adapt to the scheme (pale for light, muted darks
+  // otherwise); the foreground stays the scheme's text colour so it reads on
+  // all of them. Semantic tokens from LSP ride as foreground colors.
   const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
   terminal.set_bg_color(scheme.background_colour);
   terminal.set_fg_color(scheme.text_colour);
   terminal.clear_text_attributes();
 
-  if (set.files.empty() || selected_index < 0 ||
-      selected_index >= static_cast<int>(set.files.size())) {
-    return;  // no selection or out of range — the band stays blank
+  if (set.files.empty() || set.list_window == nullptr) {
+    return;  // no selection or no list window — the band stays blank
+  }
+  const int selected_index = selected_file_index(*set.list_window);
+  if (selected_index < 0 || selected_index >= static_cast<int>(set.files.size())) {
+    return;  // out of range — the band stays blank
   }
   const review_file &file = set.files[static_cast<std::size_t>(selected_index)];
 
@@ -1471,22 +1509,23 @@ void paint_main_content(fkcpp::term::Terminal &terminal,
 }
 
 void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
-                     review_set &set, int &selected_index) {
+                     review_set &set) {
   // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
   wm.add_menu("File", {{"Quit application (ctrl-q)",
                         [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu(
       "Review",
       {{"Next change (n)",
-        [&set, &selected_index] {
-          jump_selected_file_to_diff(set, selected_index, 1);
+        [&set] {
+          jump_selected_file_to_diff(set, 1);
         }},
        {"Previous change (p)",
-        [&set, &selected_index] {
-          jump_selected_file_to_diff(set, selected_index, -1);
+        [&set] {
+          jump_selected_file_to_diff(set, -1);
         }},
        {"Mark seen (o)",
-        [&set, &selected_index] {
+        [&wm, &set] {
+          const int selected_index = selected_file_index(*set.list_window);
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1495,7 +1534,8 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
           }
         }},
        {"Mark ok (s)",
-        [&set, &selected_index] {
+        [&wm, &set] {
+          const int selected_index = selected_file_index(*set.list_window);
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1503,7 +1543,8 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
             save_review_state(set);
           }
         }},
-       {"Mark needs-changes (c)", [&set, &selected_index] {
+       {"Mark needs-changes (c)", [&wm, &set] {
+          const int selected_index = selected_file_index(*set.list_window);
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1522,16 +1563,15 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
 }
 
 void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                   fkcpp::wm::WindowManager &wm, review_set &set,
-                   int selected_index) {
+                   fkcpp::wm::WindowManager &wm, review_set &set) {
   // Paint the bands from the current state, then let the WM's update —
   // the paint pass AND the diff emitter: it paints title bars, menu bar,
   // buttons, messages and dialogs into the Canvas over the app's band
   // paints, then returns the Terminal's escape diff of everything. One
   // call, one write; an empty diff means nothing changed (TEDI's
   // update_terminal shape).
-  paint_file_list(terminal, wm, set, selected_index);
-  paint_main_content(terminal, wm, set, selected_index);
+  paint_file_list(terminal, wm, set);
+  paint_main_content(terminal, wm, set);
   std::string output = wm.update();
   if (!output.empty()) {
     io.write(output);
@@ -1539,8 +1579,7 @@ void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
 }
 
 void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                    fkcpp::wm::WindowManager &wm, review_set &set,
-                    int &selected_index) {
+                    fkcpp::wm::WindowManager &wm, review_set &set) {
   for (;;) {
     try {
       auto events = io.get_events();  // may terminate the process from inside
@@ -1549,6 +1588,9 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
       for (auto &event : events) {
         if (wm.handle_event(*event)) {
           continue;  // WM business: dialog grab, menus, buttons, navigation
+                     // (arrow keys move the FOCUSED window's cursor — for
+                     // the list that IS the selection, and check_contents
+                     // scroll-follows it inside update())
         }
         if (event->type != io::key_event_type) {
           continue;
@@ -1558,6 +1600,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
           save_review_state(set);  // persist verdicts on exit
           io.exit(EXIT_SUCCESS);   // request only: the loop keeps pumping
         } else if (key_event->code == 'o') {
+          const int selected_index = selected_file_index(*set.list_window);
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1565,6 +1608,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
             save_review_state(set);
           }
         } else if (key_event->code == 's') {
+          const int selected_index = selected_file_index(*set.list_window);
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1574,6 +1618,7 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
         } else if (key_event->code == 'c') {
           // Needs-changes verdict — the key moved from 'n' when 'n'
           // became next-diff (settled 2026-12-25).
+          const int selected_index = selected_file_index(*set.list_window);
           if (selected_index >= 0 &&
               selected_index < static_cast<int>(set.files.size())) {
             set.files[static_cast<std::size_t>(selected_index)].review_verdict =
@@ -1582,20 +1627,11 @@ void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
           }
         } else if (key_event->code == 'n' || key_event->code == 'p') {
           // Next / previous change block in the selected file.
-          jump_selected_file_to_diff(set, selected_index,
-                                     key_event->code == 'n' ? 1 : -1);
-        } else if (key_event->code == term::KC::CURSOR_UP) {
-          if (selected_index > 0) {
-            --selected_index;
-          }
-        } else if (key_event->code == term::KC::CURSOR_DOWN) {
-          if (selected_index < static_cast<int>(set.files.size()) - 1) {
-            ++selected_index;
-          }
+          jump_selected_file_to_diff(set, key_event->code == 'n' ? 1 : -1);
         }
       }
 
-      update_screen(io, terminal, wm, set, selected_index);
+      update_screen(io, terminal, wm, set);
     } catch (const std::exception &e) {
       // Funky exit_on_error pattern: the loop is NOT left — request orderly
       // termination with the error text and keep pumping.
