@@ -1160,6 +1160,12 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
     return;  // closed by its button — the pane is gone
   }
 
+  // The title bar carries the reviewed file's path (repo-relative, the
+  // same string the list row shows) — the window identifies what it
+  // displays. This draw runs on every selection change and the first
+  // pass, so the title tracks the cursor through the list.
+  main_window->title = file.path;
+
   const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
 
   // The aligned display sequence: context / removed ('-') / added ('+')
