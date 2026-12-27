@@ -1404,18 +1404,16 @@ void paint_pane_chrome(fkcpp::term::Terminal &terminal,
 
   // The pane separator (settled 2026-12-26): a light vertical rule down
   // the list band's right edge, so the file list and the main content
-  // read as distinct regions. It crosses the TITLE row too — the bar is
-  // one continuous division, panes separated through every chrome row.
-  // The column sits one inboard of the band edge (viewport - 2): the
-  // title-bar buttons occupy the edge columns (a 2-column stride from
-  // the right), and viewport-2 lands on their blank separator cells in
-  // BOTH scrollbar states — the bar never covers a button glyph, and the
-  // buttons stay visible and clickable. The selection highlight runs to
-  // the rule's column and the rule paints over its edge cell, so the
-  // division stays unbroken. App-side by choice: the WM's band layout
-  // and its geometry pins are a settled layer; a divider there is a
-  // library conversation (recorded as an improvement idea), not tonight's
-  // accent.
+  // read as distinct regions. It runs from the first CONTENT row down —
+  // the title row belongs to the window buttons: with Funky-parity
+  // fullwidth glyphs right-aligned at the band edge (the WM's
+  // title_bar_button_run_start geometry), any rule column near the edge
+  // lands inside the button run in one scrollbar state or the other, and
+  // the buttons must stay visible and clickable. The selection highlight
+  // runs to the rule's column, so the division stays unbroken through the
+  // content. App-side by choice: the WM's band layout and its geometry
+  // pins are a settled layer; a divider there is a library conversation
+  // (recorded as an improvement idea), not tonight's accent.
   fkcpp::wm::Window *list_window = set.list_window;
   if (list_window != nullptr &&
       list_window->size_state != fkcpp::wm::window_size_state::MINIMIZED) {
@@ -1424,10 +1422,9 @@ void paint_pane_chrome(fkcpp::term::Terminal &terminal,
     terminal.set_bg_color(scheme.background_colour);
     terminal.set_fg_color(scheme.text_colour);
     terminal.clear_text_attributes();
-    // From the window's title row (y) down through the content band —
-    // one continuous bar. The title-row cell paints over the tint; the
-    // button glyphs beside it are untouched.
-    for (int row = list_window->y;
+    // From the first content row (y+1) through the band bottom — the
+    // title row keeps its buttons and tint.
+    for (int row = list_window->y + 1;
          row < list_window->y + list_window->height - 1; ++row) {
       terminal.draw_text(separator_column, row,
                          std::u32string(1, U'\u2502'));  // │
