@@ -51,7 +51,7 @@ struct viewed_file {
   std::string path;
   std::vector<std::string> lines;
   bool show_line_numbers = false;
-  fkcpp::wm::Window *window = nullptr;
+  wm::Window *window = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -68,42 +68,42 @@ std::vector<std::string> split_into_lines(const std::string &text);
 // window's content (the WM clears + blits it); called on content change
 // only (load, reload, the F6 toggle), never per pass.
 void draw_file_into_canvas(viewed_file &file,
-                           const fkcpp::wm::colour_scheme &scheme);
+                           const wm::colour_scheme &scheme);
 
 // Terminal bring-up: mouse reporting mode, initialize (the protocol's
 // failure shape — on error this posts the exit request and pumps until
 // attempt_exit terminates; it NEVER returns), cursor hidden, keys wired.
-void bring_up_terminal(fkcpp::io::IoObject &io,
-                       fkcpp::term::Terminal &terminal);
+void bring_up_terminal(io::IoObject &io,
+                       term::Terminal &terminal);
 
 // One window per file argument: load (failures report through the message
 // line and leave an empty window), create, wire the close notification,
 // set the owner-data extents. `files` is filled in place — the on_close
 // captures reference its elements, so it must never reallocate after.
-void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void load_viewed_files(io::IoObject &io, wm::WindowManager &wm,
                        std::vector<viewed_file> &files, int argument_count,
                        char **arguments);
 
 // TEDI's toggle_line_numbers: flips the FOCUSED file's per-file flag.
-void toggle_line_numbers(fkcpp::wm::WindowManager &wm,
+void toggle_line_numbers(wm::WindowManager &wm,
                          std::vector<viewed_file> &files);
 
 // TEDI's $reload: re-reads the FOCUSED file from disk, refreshes the
 // extents, clamps the scroll; a failed re-read keeps the old content.
-void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void reload_focused_file(io::IoObject &io, wm::WindowManager &wm,
                          std::vector<viewed_file> &files);
 
 // The menu bar in TEDI's order — File, View, Help.
-void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void add_viewer_menus(io::IoObject &io, wm::WindowManager &wm,
                       std::vector<viewed_file> &files);
 
 // The WM's update IS the pass: clear + blit + chrome + diff, written
 // through io. The app draws into canvases on content change only.
-void update_screen(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm);
+void update_screen(io::IoObject &io, wm::WindowManager &wm);
 
 // The event loop: get_events → WM routing → app keys (ctrl-q, F6, ctrl-r)
 // → repaint. Never left; errors request termination and keep pumping.
-void run_event_loop(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void run_event_loop(io::IoObject &io, wm::WindowManager &wm,
                     std::vector<viewed_file> &files);
 
 }  // namespace
@@ -114,7 +114,7 @@ int main(int argument_count, char **arguments) {
     return EXIT_FAILURE;
   }
 
-  fkcpp::io::IoObject io;
+  io::IoObject io;
   // Log levels are application-specific (settled 2026-12-25): the viewer
   // owns their meanings — today 1 = load/reload failure reports (the only
   // messages), and logging is silent until a level is enabled, so the
@@ -122,10 +122,10 @@ int main(int argument_count, char **arguments) {
   // announce).
   io.enable_logging(1);
 
-  fkcpp::term::Terminal terminal;
+  term::Terminal terminal;
   bring_up_terminal(io, terminal);
 
-  fkcpp::wm::WindowManager wm(terminal);
+  wm::WindowManager wm(terminal);
 
   std::vector<viewed_file> files;
   load_viewed_files(io, wm, files, argument_count, arguments);
@@ -199,11 +199,11 @@ std::vector<std::string> split_into_lines(const std::string &text) {
 // per pass: a scroll needs zero app work, Michael's model. Lines clip to
 // the canvas by construction (Canvas bounds-checks every cell).
 void draw_file_into_canvas(viewed_file &file,
-                           const fkcpp::wm::colour_scheme &scheme) {
+                           const wm::colour_scheme &scheme) {
   if (file.window == nullptr) {
     return;  // closed by its button: the observation was nulled
   }
-  fkcpp::wm::Window &window = *file.window;
+  wm::Window &window = *file.window;
   const int gutter = line_number_gutter_width(file);
   int longest_line = 0;
   for (const std::string &line : file.lines) {
@@ -236,12 +236,12 @@ void draw_file_into_canvas(viewed_file &file,
   }
 }
 
-void bring_up_terminal(fkcpp::io::IoObject &io,
-                       fkcpp::term::Terminal &terminal) {
+void bring_up_terminal(io::IoObject &io,
+                       term::Terminal &terminal) {
   // Mouse reporting on CLICKS before initialize (TEDI parity): the title-
   // bar buttons paint only when reporting is enabled (do_show_mouse_ui),
   // and the click routing needs reported events to act on.
-  terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::CLICKS;
+  terminal.mouse_reporting = term::mouse_reporting_mode::CLICKS;
   try {
     terminal.initialize(io);
   } catch (const std::exception &error) {
@@ -268,7 +268,7 @@ void bring_up_terminal(fkcpp::io::IoObject &io,
                       &term::create_key_events);
 }
 
-void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void load_viewed_files(io::IoObject &io, wm::WindowManager &wm,
                        std::vector<viewed_file> &files, int argument_count,
                        char **arguments) {
   // Reserve first: the on_close captures below reference the vector's
@@ -279,7 +279,7 @@ void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
     viewed_file &file = files.back();  // stable: the capacity is reserved
     file.path = arguments[i];
     try {
-      const std::string loaded = fkcpp::posix::load_file(file.path);
+      const std::string loaded = posix::load_file(file.path);
       file.lines = split_into_lines(loaded);
     } catch (const std::exception &error) {
       wm.show_message(0, 5, "could not load " + file.path);
@@ -300,14 +300,14 @@ void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
   }
 }
 
-void toggle_line_numbers(fkcpp::wm::WindowManager &wm,
+void toggle_line_numbers(wm::WindowManager &wm,
                          std::vector<viewed_file> &files) {
   // TEDI's toggle flips the CURRENT page's per-file flag; the viewer's
   // command context is the focused window. No focus, nothing happens
   // (TEDI: no page, no toggle). Both the View menu item and F6 arrive
   // here. (TEDI refuses the toggle in plain-text mode; the viewer has no
   // such mode.)
-  fkcpp::wm::Window *focused = wm.focused_window();
+  wm::Window *focused = wm.focused_window();
   if (focused == nullptr) {
     return;
   }
@@ -323,7 +323,7 @@ void toggle_line_numbers(fkcpp::wm::WindowManager &wm,
   }
 }
 
-void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void reload_focused_file(io::IoObject &io, wm::WindowManager &wm,
                          std::vector<viewed_file> &files) {
   // TEDI's $reload (new_tedi/editor.fky:3102, "reloads the current
   // document") re-runs the focused page's filename through the load path.
@@ -334,7 +334,7 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
   // re-read keeps the old content and reports through the message line +
   // log, the startup load-failure shape. File menu item AND ctrl-r arrive
   // here; no focus, nothing happens (TEDI: no page, no reload).
-  fkcpp::wm::Window *focused = wm.focused_window();
+  wm::Window *focused = wm.focused_window();
   if (focused == nullptr) {
     return;
   }
@@ -343,7 +343,7 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
       continue;
     }
     try {
-      const std::string loaded = fkcpp::posix::load_file(file.path);
+      const std::string loaded = posix::load_file(file.path);
       file.lines = split_into_lines(loaded);
       // The canvas IS the window's content: redraw it with the new lines
       // (set_content_size resizes the canvas and refreshes the extent in
@@ -375,7 +375,7 @@ void reload_focused_file(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
   }
 }
 
-void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void add_viewer_menus(io::IoObject &io, wm::WindowManager &wm,
                       std::vector<viewed_file> &files) {
   // The menu bar in TEDI's order — File, View, Help — minus the editing
   // entries: Reread reloads the focused document; Quit requests exit from
@@ -391,16 +391,16 @@ void add_viewer_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
   wm.add_menu("View", {{"Line numbers (F6)",
                         [&wm, &files] { toggle_line_numbers(wm, files); }}});
   wm.add_menu("Help", {{"About", [&wm] {
-                          wm.open_dialog(fkcpp::wm::Dialog{
+                          wm.open_dialog(wm::Dialog{
                               "About",
                               {"text_viewer 0.1", "a simple text viewer",
                                "the fkcpp-tools project",
-                               std::vector<fkcpp::wm::dialog_push_button>{
+                               std::vector<wm::dialog_push_button>{
                                    {"Ok", '\0', nullptr}}}});
                         }}});
 }
 
-void update_screen(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm) {
+void update_screen(io::IoObject &io, wm::WindowManager &wm) {
   // The WM's update IS the whole pass now (settled 2026-12-26, window-
   // canvas concept Step 2): it clears each window's content band, blits
   // the canvas's visible slice, paints title bars, menu bar, buttons,
@@ -415,7 +415,7 @@ void update_screen(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm) {
   }
 }
 
-void run_event_loop(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void run_event_loop(io::IoObject &io, wm::WindowManager &wm,
                     std::vector<viewed_file> &files) {
   for (;;) {
     try {

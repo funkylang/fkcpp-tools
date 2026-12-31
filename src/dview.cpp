@@ -94,7 +94,7 @@ int compute_list_pane_width(int terminal_width) {
 // stale copy of it. Declared after review_set (below); defined near the
 // paint functions.
 struct review_set;
-int selected_file_index(const fkcpp::wm::Window &list_window);
+int selected_file_index(const wm::Window &list_window);
 
 // Color theme for semantic tokens. Maps LEGEND NAMES (the server's type
 // vocabulary — indices are server-specific) to terminal colors; names not
@@ -138,7 +138,7 @@ void scan_lexical_line(const std::string &language, const std::string &line,
                        std::vector<lexical_span> &spans_out);
 
 // True when [start, start+length) overlaps any semantic token of `token_line`.
-bool lexical_overlaps_token(const fkcpp::lsp::SemanticToken *tokens,
+bool lexical_overlaps_token(const lsp::SemanticToken *tokens,
                             std::size_t token_count, int token_line, int start,
                             int length);
 
@@ -151,7 +151,7 @@ struct diff_colors {
   uint32_t added_bg;
 };
 
-diff_colors diff_colors_for(const fkcpp::wm::colour_scheme &scheme) {
+diff_colors diff_colors_for(const wm::colour_scheme &scheme) {
   if (scheme.name == "light") {
     return {0xFFC0C0, 0xC0FFC0};
   }
@@ -189,7 +189,7 @@ struct review_file {
   bool is_added = false;                  // not in the before tree
   bool is_deleted = false;                // removed: shown from before content
   verdict review_verdict = verdict::NONE;
-  fkcpp::wm::Window *window = nullptr;  // WM observation, may be nulled
+  wm::Window *window = nullptr;  // WM observation, may be nulled
 };
 
 // The resolved review set for one run: where the repo lives, what to
@@ -199,11 +199,11 @@ struct review_set {
   std::string base_ref;          // "HEAD" or "" for working-tree compare
   bool pending_changes = false;  // true: status showed >= 1 changed file
   std::vector<review_file> files;
-  fkcpp::wm::Window *list_window = nullptr;  // WM observation, may be nulled
-  fkcpp::wm::Window *main_window = nullptr;  // WM observation, may be nulled
-  std::unique_ptr<fkcpp::lsp::Client>
+  wm::Window *list_window = nullptr;  // WM observation, may be nulled
+  wm::Window *main_window = nullptr;  // WM observation, may be nulled
+  std::unique_ptr<lsp::Client>
       lsp_client;  // LSP client for semantic tokens
-  std::map<std::string, std::vector<fkcpp::lsp::SemanticToken>>
+  std::map<std::string, std::vector<lsp::SemanticToken>>
       token_cache;  // file path -> tokens
   // App-side lexical spans per file line (keywords/comments) — computed
   // once per file in a single ordered scan (block-comment state carries),
@@ -271,7 +271,7 @@ std::vector<int> diff_block_starts(const std::vector<diff_row> &rows);
 // valid range. direction +1 = next block, -1 = previous block; no blocks
 // or nothing to move = unchanged. Returns the landed block's start row
 // (-1 when nothing moved) so the caller can remember it for retracing.
-int jump_to_diff(fkcpp::wm::Window *main_window,
+int jump_to_diff(wm::Window *main_window,
                  const std::vector<diff_row> &rows, int from_row,
                  int direction);
 
@@ -291,33 +291,33 @@ std::vector<std::string> split_into_lines(const std::string &text);
 // Terminal bring-up: mouse reporting mode, initialize (the protocol's
 // failure shape — on error this posts the exit request and pumps until
 // attempt_exit terminates; it NEVER returns), cursor hidden, keys wired.
-void bring_up_terminal(fkcpp::io::IoObject &io,
-                       fkcpp::term::Terminal &terminal);
+void bring_up_terminal(io::IoObject &io,
+                       term::Terminal &terminal);
 
 // Resolve the review set BEFORE the WM comes up — a bad path or git
 // failure reports through the message line + log and exits cleanly.
 review_set resolve_review_set_or_fail(const std::string &path_argument,
-                                      fkcpp::io::IoObject &io);
+                                      io::IoObject &io);
 
 // Build the two-pane layout: split the root vertically (list left, main
 // right), create both windows, wire close notifications. The list window
 // holds the file pane; the main window shows the selected file.
-void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
-                         const fkcpp::term::Terminal &terminal);
+void build_review_layout(wm::WindowManager &wm, review_set &set,
+                         const term::Terminal &terminal);
 
 // Draw the file list into the list window's canvas — one row per
 // review-set entry at its content row, with verdict markers and selection
 // highlight (the WM's blit places the visible slice; scrolling needs no
 // app work). Called on content change (verdict keys, load) and when the
 // band geometry changed underneath (resize hook in update_screen).
-void draw_file_list_into_canvas(fkcpp::wm::WindowManager &wm, review_set &set);
+void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set);
 
 // Draw the selected file's diff into the main window's canvas — the
 // interleaved display rows at their content rows: context plain, removed
 // on red, added/changed on green; gutter numbers, LSP semantic tokens and
 // lexical accents ride along. Called on selection change, verdict change
 // (the label shifts row widths) and load.
-void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
+void draw_main_content_into_canvas(wm::WindowManager &wm,
                                    review_set &set);
 
 // The viewport-pinned chrome the canvases cannot carry: the list pane's
@@ -325,23 +325,23 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
 // app-side AFTER the WM's blit (the blit would overwrite canvas cells at
 // those columns), then diffed through a second Terminal::update() in the
 // same frame — update_screen owns that pair.
-void paint_pane_chrome(fkcpp::term::Terminal &terminal,
-                       const fkcpp::wm::WindowManager &wm, review_set &set);
+void paint_pane_chrome(term::Terminal &terminal,
+                       const wm::WindowManager &wm, review_set &set);
 
 // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
-void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
                      review_set &set);
 
 // Paint + emit one pass: the app's band paints, then the WM's update (the
 // paint pass AND the diff emitter) writes its escape diff through io.
-void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                   fkcpp::wm::WindowManager &wm, review_set &set);
+void update_screen(io::IoObject &io, term::Terminal &terminal,
+                   wm::WindowManager &wm, review_set &set);
 
 // The event loop: get_events → WM routing → app keys (ctrl-q, verdicts,
 // navigation) → repaint. Never left; errors request termination and keep
 // pumping.
-void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                    fkcpp::wm::WindowManager &wm, review_set &set);
+void run_event_loop(io::IoObject &io, term::Terminal &terminal,
+                    wm::WindowManager &wm, review_set &set);
 
 }  // namespace
 
@@ -351,14 +351,14 @@ int main(int argument_count, char **arguments) {
     return EXIT_FAILURE;
   }
 
-  fkcpp::io::IoObject io;
+  io::IoObject io;
   // Log levels are application-specific (settled 2026-12-25): dview owns
   // their meanings — today 1 = git/review failures, and logging is silent
   // until a level is enabled, so the opt-in comes first (before bring-up:
   // an initialize failure must still announce).
   io.enable_logging(1);
 
-  fkcpp::term::Terminal terminal;
+  term::Terminal terminal;
   bring_up_terminal(io, terminal);
 
   // Resolve the review set BEFORE the WM comes up — a bad path or git
@@ -381,7 +381,7 @@ int main(int argument_count, char **arguments) {
 
   load_review_state(set);
 
-  fkcpp::wm::WindowManager wm(terminal);
+  wm::WindowManager wm(terminal);
 
   build_review_layout(wm, set, terminal);
 
@@ -426,7 +426,7 @@ std::string run_git(const std::string &repository,
 }
 
 review_set resolve_review_set_or_fail(const std::string &path_argument,
-                                      fkcpp::io::IoObject &io) {
+                                      io::IoObject &io) {
   // Wrap resolve_review_set with io-logged failure reporting. The raw
   // resolver throws on git failures; this variant logs and rethrows so
   // main can exit cleanly.
@@ -504,7 +504,7 @@ review_set resolve_review_set(const std::string &path_argument) {
         } else if (file.is_added) {
           // Added: read from the working tree.
           const std::string loaded =
-              fkcpp::posix::load_file(set.repo_path + "/" + file.path);
+              posix::load_file(set.repo_path + "/" + file.path);
           file.lines = split_into_lines(loaded);
           file.before_lines = {};  // empty = added
         } else {
@@ -513,14 +513,14 @@ review_set resolve_review_set(const std::string &path_argument) {
               run_git(set.repo_path, {"show", "HEAD:" + file.path});
           file.before_lines = split_into_lines(before);
           const std::string after =
-              fkcpp::posix::load_file(set.repo_path + "/" + file.path);
+              posix::load_file(set.repo_path + "/" + file.path);
           file.lines = split_into_lines(after);
         }
       } catch (const std::exception &error) {
         // A failed load leaves the file empty — the paint pass shows a
         // blank band and the log carries the failure. The review set
         // survives; the user can still walk through it.
-        fkcpp::io::IoObject temp_io;  // local logging for this scope
+        io::IoObject temp_io;  // local logging for this scope
         temp_io.enable_logging(1);
         temp_io.log("dview: cannot load " + file.path + ": " + error.what());
       }
@@ -588,7 +588,7 @@ void load_review_state(review_set &set) {
   // NONE; the save path recreates the store on exit.
   const std::string state_path = set.repo_path + "/.dview/review-state";
   try {
-    const std::string content = fkcpp::posix::load_file(state_path);
+    const std::string content = posix::load_file(state_path);
     std::size_t line_start = 0;
     while (line_start <= content.size()) {
       const std::size_t line_feed = content.find('\n', line_start);
@@ -627,7 +627,7 @@ void save_review_state(const review_set &set) {
   // sacred, the state is best-effort.
   const std::string store_dir = set.repo_path + "/.dview";
   try {
-    fkcpp::posix::mkdir(store_dir, 0755);
+    posix::mkdir(store_dir, 0755);
   } catch (const std::exception &) {
     // The directory may already exist — make_directory throwing EEXIST is
     // not a failure for our purposes; the open below will tell us.
@@ -639,9 +639,9 @@ void save_review_state(const review_set &set) {
                std::to_string(static_cast<int>(file.review_verdict)) + "\n";
   }
   try {
-    fkcpp::posix::save_file(state_path, content);
+    posix::save_file(state_path, content);
   } catch (const std::exception &error) {
-    fkcpp::io::IoObject temp_io;  // local logging for this scope
+    io::IoObject temp_io;  // local logging for this scope
     temp_io.enable_logging(1);
     temp_io.log("dview: cannot save review state: " +
                 std::string(error.what()));
@@ -714,7 +714,7 @@ std::vector<int> diff_block_starts(const std::vector<diff_row> &rows) {
   return starts;
 }
 
-int jump_to_diff(fkcpp::wm::Window *main_window,
+int jump_to_diff(wm::Window *main_window,
                  const std::vector<diff_row> &rows, int from_row,
                  int direction) {
   // from_row is the CURRENT anchor as a 0-based display-row index.
@@ -948,11 +948,11 @@ void scan_lexical_line(const std::string &language, const std::string &line,
   }
 }
 
-bool lexical_overlaps_token(const fkcpp::lsp::SemanticToken *tokens,
+bool lexical_overlaps_token(const lsp::SemanticToken *tokens,
                             std::size_t token_count, int token_line, int start,
                             int length) {
   for (std::size_t t = 0; t < token_count; ++t) {
-    const fkcpp::lsp::SemanticToken &token = tokens[t];
+    const lsp::SemanticToken &token = tokens[t];
     if (token.line != token_line) {
       continue;
     }
@@ -965,12 +965,12 @@ bool lexical_overlaps_token(const fkcpp::lsp::SemanticToken *tokens,
   return false;
 }
 
-void bring_up_terminal(fkcpp::io::IoObject &io,
-                       fkcpp::term::Terminal &terminal) {
+void bring_up_terminal(io::IoObject &io,
+                       term::Terminal &terminal) {
   // Mouse reporting on CLICKS before initialize (TEDI parity): the title-
   // bar buttons paint only when reporting is enabled (do_show_mouse_ui),
   // and the click routing needs reported events to act on.
-  terminal.mouse_reporting = fkcpp::term::mouse_reporting_mode::CLICKS;
+  terminal.mouse_reporting = term::mouse_reporting_mode::CLICKS;
   try {
     terminal.initialize(io);
   } catch (const std::exception &error) {
@@ -997,14 +997,14 @@ void bring_up_terminal(fkcpp::io::IoObject &io,
                       &term::create_key_events);
 }
 
-void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
-                         const fkcpp::term::Terminal &terminal) {
+void build_review_layout(wm::WindowManager &wm, review_set &set,
+                         const term::Terminal &terminal) {
   // Two columns of the flat pane model (settled 2026-12-31): the desktop
   // holds a vector of panes; add_pane appends a column and set_pane_width
   // requests the list's cell width directly — the per-mille conversion,
   // the renormalisation and the verified landing all live in the WM now.
-  fkcpp::wm::Pane &list_pane = wm.add_pane();
-  fkcpp::wm::Pane &main_pane = wm.add_pane();
+  wm::Pane &list_pane = wm.add_pane();
+  wm::Pane &main_pane = wm.add_pane();
 
   const int terminal_width = (terminal.width > 0) ? terminal.width : 80;
   const int list_width = compute_list_pane_width(terminal_width);
@@ -1012,8 +1012,8 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
 
   // The list window stacks in the left column, the main window in the
   // right one.
-  fkcpp::wm::Window &list_window = wm.create_window(list_pane, "Files");
-  fkcpp::wm::Window &main_window = wm.create_window(main_pane, "Main");
+  wm::Window &list_window = wm.create_window(list_pane, "Files");
+  wm::Window &main_window = wm.create_window(main_pane, "Main");
 
   // Wire close notifications: a CLOSE-button press destroys the window
   // under the app's feet; the notification nulls the observation instead
@@ -1067,7 +1067,7 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
   wm.focus_window(list_window);
 }
 
-int selected_file_index(const fkcpp::wm::Window &list_window) {
+int selected_file_index(const wm::Window &list_window) {
   // The selection's single read path: derive the 0-based index from the
   // list window's cursor (1-based logical content coordinates, Funky
   // parity). A missing cursor (empty list / closed window) = -1.
@@ -1077,7 +1077,7 @@ int selected_file_index(const fkcpp::wm::Window &list_window) {
   return *list_window.cursor_row - 1;
 }
 
-void draw_file_list_into_canvas(fkcpp::wm::WindowManager &wm, review_set &set) {
+void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
   // Draw every file row into the list window's canvas at its content row
   // (window-canvas concept Step 2): the WM's blit places the visible
   // slice, so scrolling needs no app work — and unlike the old per-pass
@@ -1086,11 +1086,11 @@ void draw_file_list_into_canvas(fkcpp::wm::WindowManager &wm, review_set &set) {
   // selection highlight and the ellipsis clip all live at content
   // coordinates; the separator rule is viewport-pinned chrome and rides
   // paint_pane_chrome instead.
-  fkcpp::wm::Window *list_window = set.list_window;
+  wm::Window *list_window = set.list_window;
   if (list_window == nullptr) {
     return;  // closed by its button — the pane is gone
   }
-  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
+  const wm::colour_scheme &scheme = wm.current_colour_scheme();
   const int selected_index = selected_file_index(*list_window);
 
   // The clip width for row text: the reserved viewport minus the
@@ -1144,7 +1144,7 @@ void draw_file_list_into_canvas(fkcpp::wm::WindowManager &wm, review_set &set) {
   }
 }
 
-void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
+void draw_main_content_into_canvas(wm::WindowManager &wm,
                                    review_set &set) {
   // Draw the selected file's diff into the main window's canvas — the
   // window-canvas concept Step 2: every display row sits at its content
@@ -1167,7 +1167,7 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
   // The main window is the SECOND window created (the split's second half).
   // Track its pointer from build_review_layout (the WM does not expose
   // all_windows(); the app owns the observation).
-  fkcpp::wm::Window *main_window = set.main_window;
+  wm::Window *main_window = set.main_window;
   if (main_window == nullptr) {
     return;  // closed by its button — the pane is gone
   }
@@ -1178,7 +1178,7 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
   // pass, so the title tracks the cursor through the list.
   main_window->title = file.path;
 
-  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
+  const wm::colour_scheme &scheme = wm.current_colour_scheme();
 
   // The aligned display sequence: context / removed ('-') / added ('+')
   // rows interleaved — removed lines are shown inline now (the red/green
@@ -1188,28 +1188,28 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
       compute_display_rows(file.before_lines, file.lines);
 
   // Request semantic tokens for this file if not cached.
-  std::vector<fkcpp::lsp::SemanticToken> *tokens_ptr = nullptr;
+  std::vector<lsp::SemanticToken> *tokens_ptr = nullptr;
   auto cache_it = set.token_cache.find(file.path);
   if (cache_it == set.token_cache.end()) {
     // Not cached — request from LSP.
     if (!set.lsp_client) {
-      set.lsp_client = std::make_unique<fkcpp::lsp::Client>();
+      set.lsp_client = std::make_unique<lsp::Client>();
     }
-    std::string language = fkcpp::lsp::detect_language(file.path);
+    std::string language = lsp::detect_language(file.path);
     std::string full_path = set.repo_path + "/" + file.path;
     std::string content;
     for (const auto &line : file.lines) {
       content += line + "\n";
     }
     try {
-      std::vector<fkcpp::lsp::SemanticToken> tokens =
+      std::vector<lsp::SemanticToken> tokens =
           set.lsp_client->request_semantic_tokens(language, full_path, content);
       cache_it = set.token_cache.emplace(file.path, std::move(tokens)).first;
     } catch (const std::exception &) {
       // LSP failed — cache empty tokens, continue without highlighting.
       cache_it =
           set.token_cache
-              .emplace(file.path, std::vector<fkcpp::lsp::SemanticToken>{})
+              .emplace(file.path, std::vector<lsp::SemanticToken>{})
               .first;
     }
   }
@@ -1221,7 +1221,7 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
   // no-op for languages without a lexical pass.
   auto lex_it = set.lexical_cache.find(file.path);
   if (lex_it == set.lexical_cache.end()) {
-    const std::string lexical_language = fkcpp::lsp::detect_language(file.path);
+    const std::string lexical_language = lsp::detect_language(file.path);
     std::vector<std::vector<lexical_span>> per_line;
     bool in_block_comment = false;
     for (const std::string &line : file.lines) {
@@ -1246,7 +1246,7 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
   std::vector<uint32_t> type_colors;
   if (set.lsp_client) {
     const std::vector<std::string> &legend =
-        set.lsp_client->token_legend(fkcpp::lsp::detect_language(file.path));
+        set.lsp_client->token_legend(lsp::detect_language(file.path));
     for (const std::string &name : legend) {
       uint32_t color = scheme.text_colour;
       if (name == "comment") {
@@ -1328,9 +1328,9 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
     const int token_line = (row.kind == '-') ? -1 : row.after_number - 1;
     std::size_t pos = 0;
     while (pos < row.text.size()) {
-      const fkcpp::lsp::SemanticToken *hit = nullptr;
+      const lsp::SemanticToken *hit = nullptr;
       if (token_line >= 0) {
-        for (const fkcpp::lsp::SemanticToken &token : *tokens_ptr) {
+        for (const lsp::SemanticToken &token : *tokens_ptr) {
           if (token.line == token_line &&
               token.start_char + token.length > static_cast<int>(pos)) {
             hit = &token;
@@ -1404,8 +1404,8 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
   }
 }
 
-void paint_pane_chrome(fkcpp::term::Terminal &terminal,
-                       const fkcpp::wm::WindowManager &wm, review_set &set) {
+void paint_pane_chrome(term::Terminal &terminal,
+                       const wm::WindowManager &wm, review_set &set) {
   // The viewport-pinned chrome the content canvases cannot carry: it
   // references the band's RIGHT EDGE, which moves with scrollbars and
   // resizes, so it paints app-side AFTER the WM's blit (the blit would
@@ -1420,7 +1420,7 @@ void paint_pane_chrome(fkcpp::term::Terminal &terminal,
   // ordering bug that settled the move. The WM carves a 1-cell gutter at
   // every split boundary and paints the rule along it, in its own pass,
   // between the bands and the overlays.
-  const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
+  const wm::colour_scheme &scheme = wm.current_colour_scheme();
 
   // The change-overview bar (tkdiff-style): every display row maps into
   // one of the band's rows as bar cells — 1:1 top-aligned when the file
@@ -1435,10 +1435,10 @@ void paint_pane_chrome(fkcpp::term::Terminal &terminal,
   // bar columns: the content canvas now spans the full width, so the bar
   // must cover what scrolls under it — the settled look keeps its blank
   // track with glyphs marking the changes.
-  fkcpp::wm::Window *main_window = set.main_window;
+  wm::Window *main_window = set.main_window;
   if (set.files.empty() || set.list_window == nullptr ||
       main_window == nullptr ||
-      main_window->size_state == fkcpp::wm::window_size_state::MINIMIZED) {
+      main_window->size_state == wm::window_size_state::MINIMIZED) {
     return;
   }
   const int selected_index = selected_file_index(*set.list_window);
@@ -1556,7 +1556,7 @@ void paint_pane_chrome(fkcpp::term::Terminal &terminal,
   terminal.set_fg_color(scheme.text_colour);
 }
 
-void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
+void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
                      review_set &set) {
   // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
   wm.add_menu("File", {{"Quit application (ctrl-q)",
@@ -1598,17 +1598,17 @@ void add_dview_menus(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
           }
         }}});
   wm.add_menu("Help", {{"About", [&wm] {
-                          wm.open_dialog(fkcpp::wm::Dialog{
+                          wm.open_dialog(wm::Dialog{
                               "About",
                               {"dview 0.1", "the review application",
                                "the fkcpp-tools project",
-                               std::vector<fkcpp::wm::dialog_push_button>{
+                               std::vector<wm::dialog_push_button>{
                                    {"Ok", '\0', nullptr}}}});
                         }}});
 }
 
-void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                   fkcpp::wm::WindowManager &wm, review_set &set) {
+void update_screen(io::IoObject &io, term::Terminal &terminal,
+                   wm::WindowManager &wm, review_set &set) {
   // The canvas redraw hooks (window-canvas concept Step 2): the canvases
   // are drawn on CONTENT change only — everything else between passes is
   // static. Selection moves (the cursor IS the selection) redraw the main
@@ -1647,8 +1647,8 @@ void update_screen(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
   }
 }
 
-void run_event_loop(fkcpp::io::IoObject &io, fkcpp::term::Terminal &terminal,
-                    fkcpp::wm::WindowManager &wm, review_set &set) {
+void run_event_loop(io::IoObject &io, term::Terminal &terminal,
+                    wm::WindowManager &wm, review_set &set) {
   for (;;) {
     try {
       auto events = io.get_events();  // may terminate the process from inside
