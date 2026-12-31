@@ -974,20 +974,21 @@ void bring_up_terminal(fkcpp::io::IoObject &io,
 
 void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
                          const fkcpp::term::Terminal &terminal) {
-  // Split the root pane vertically (list left, main right). split_pane
-  // returns the SECOND child's handle; the root becomes an internal node.
-  const fkcpp::wm::PaneHandle root = wm.root_handle();
-  const fkcpp::wm::PaneHandle main_pane =
-      wm.split_pane(root, fkcpp::wm::split_direction::VERTICAL);
+  // Two columns of the flat pane model (settled 2026-12-31): the desktop
+  // holds a vector of panes; add_pane appends a column and set_pane_width
+  // requests the list's cell width directly — the per-mille conversion,
+  // the renormalisation and the verified landing all live in the WM now.
+  fkcpp::wm::Pane &list_pane = wm.add_pane();
+  fkcpp::wm::Pane &main_pane = wm.add_pane();
 
-  // The list window goes in the FIRST half (the root's original leaf). Get
-  // its handle to create the window there.
-  const fkcpp::wm::PaneHandle first_pane = wm.first_child_handle(root);
-  fkcpp::wm::Window &list_window =
-      wm.create_window_in_pane(first_pane, "Files");
+  const int terminal_width = (terminal.width > 0) ? terminal.width : 80;
+  const int list_width = compute_list_pane_width(terminal_width);
+  wm.set_pane_width(list_pane, list_width);
 
-  // The main window goes in the second half (the pane we got from split).
-  fkcpp::wm::Window &main_window = wm.create_window_in_pane(main_pane, "Main");
+  // The list window stacks in the left column, the main window in the
+  // right one.
+  fkcpp::wm::Window &list_window = wm.create_window(list_pane, "Files");
+  fkcpp::wm::Window &main_window = wm.create_window(main_pane, "Main");
 
   // Wire close notifications: a CLOSE-button press destroys the window
   // under the app's feet; the notification nulls the observation instead
@@ -999,23 +1000,6 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
   // all_windows(); the app owns the observations).
   set.list_window = &list_window;
   set.main_window = &main_window;
-
-  // Compute the list pane width from the terminal width: 1/4 of the screen,
-  // clamped to [15, 30] so it stays usable on narrow screens and doesn't
-  // dominate wide ones. The split starts at an even 50/50; resize_pane
-  // moves the DIVIDER, and dividers live on LEAVES — after splitting the
-  // root it is an internal node (a resize there is a no-op), so the drag
-  // goes through the first child: in a vertical split the first child
-  // faces RIGHT, and a negative delta shrinks it toward the target. The
-  // tree stores per-mille shares, so the ratio survives terminal resizes.
-  // The share applies to the PANE space — the terminal width minus the
-  // border gutter the split carves — so the default 50/50 lands on
-  // (W-1)/2, and the delta below moves whole cells from there.
-  const int terminal_width = (terminal.width > 0) ? terminal.width : 80;
-  const int list_width = compute_list_pane_width(terminal_width);
-  const int default_half = (terminal_width - 1) / 2;
-  const int delta = list_width - default_half;  // negative: shrink the list
-  wm.resize_pane(first_pane, fkcpp::wm::pane_edge::RIGHT, delta);
 
   // The main window shows the selected file — set its extents and wire it
   // into the review_file vector (v1: one window per run, showing one file

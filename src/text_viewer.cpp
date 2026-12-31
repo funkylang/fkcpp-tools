@@ -285,7 +285,7 @@ void load_viewed_files(fkcpp::io::IoObject &io, fkcpp::wm::WindowManager &wm,
       wm.show_message(0, 5, "could not load " + file.path);
       io.log("text_viewer: " + file.path + ": " + error.what());
     }
-    file.window = &wm.create_window(file.path);
+    file.window = &wm.create_window(wm, file.path);
     // The WM owns the windows: a CLOSE-button press destroys one under the
     // app's feet, so the notification nulls the observation instead of
     // leaving a dangling pointer for the paint pass.
