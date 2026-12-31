@@ -1008,9 +1008,12 @@ void build_review_layout(fkcpp::wm::WindowManager &wm, review_set &set,
   // goes through the first child: in a vertical split the first child
   // faces RIGHT, and a negative delta shrinks it toward the target. The
   // tree stores per-mille shares, so the ratio survives terminal resizes.
+  // The share applies to the PANE space — the terminal width minus the
+  // border gutter the split carves — so the default 50/50 lands on
+  // (W-1)/2, and the delta below moves whole cells from there.
   const int terminal_width = (terminal.width > 0) ? terminal.width : 80;
   const int list_width = compute_list_pane_width(terminal_width);
-  const int default_half = terminal_width / 2;
+  const int default_half = (terminal_width - 1) / 2;
   const int delta = list_width - default_half;  // negative: shrink the list
   wm.resize_pane(first_pane, fkcpp::wm::pane_edge::RIGHT, delta);
 
@@ -1394,42 +1397,21 @@ void draw_main_content_into_canvas(fkcpp::wm::WindowManager &wm,
 
 void paint_pane_chrome(fkcpp::term::Terminal &terminal,
                        const fkcpp::wm::WindowManager &wm, review_set &set) {
-  // The viewport-pinned chrome the content canvases cannot carry — both
-  // pieces reference the band's RIGHT EDGE, which moves with scrollbars
-  // and resizes, so they paint app-side AFTER the WM's blit (the blit
-  // would overwrite canvas cells at those columns) and ride update_screen's
+  // The viewport-pinned chrome the content canvases cannot carry: it
+  // references the band's RIGHT EDGE, which moves with scrollbars and
+  // resizes, so it paints app-side AFTER the WM's blit (the blit would
+  // overwrite canvas cells at those columns) and rides update_screen's
   // second Terminal::update() diff in the same frame — identical content
   // erased by the band clear and repainted here, one write burst.
+  //
+  // The pane separator is NOT here: it moved into the WM (settled
+  // 2026-12-31 — borders are the bottom-most layer together with window
+  // contents; menus and dialog boxes may overdraw them). An app-side rule
+  // painted after wm.update() landed ABOVE menu popups and dialogs — the
+  // ordering bug that settled the move. The WM carves a 1-cell gutter at
+  // every split boundary and paints the rule along it, in its own pass,
+  // between the bands and the overlays.
   const fkcpp::wm::colour_scheme &scheme = wm.current_colour_scheme();
-
-  // The pane separator (settled 2026-12-26): a light vertical rule down
-  // the list band's right edge, so the file list and the main content
-  // read as distinct regions. It runs from the first CONTENT row down —
-  // the title row belongs to the window buttons: with Funky-parity
-  // fullwidth glyphs right-aligned at the band edge (the WM's
-  // title_bar_button_run_start geometry), any rule column near the edge
-  // lands inside the button run in one scrollbar state or the other, and
-  // the buttons must stay visible and clickable. The selection highlight
-  // runs to the rule's column, so the division stays unbroken through the
-  // content. App-side by choice: the WM's band layout and its geometry
-  // pins are a settled layer; a divider there is a library conversation
-  // (recorded as an improvement idea), not tonight's accent.
-  fkcpp::wm::Window *list_window = set.list_window;
-  if (list_window != nullptr &&
-      list_window->size_state != fkcpp::wm::window_size_state::MINIMIZED) {
-    const int separator_column =
-        list_window->x + list_window->viewport_width() - 2;
-    terminal.set_bg_color(scheme.background_colour);
-    terminal.set_fg_color(scheme.text_colour);
-    terminal.clear_text_attributes();
-    // From the first content row (y+1) through the band bottom — the
-    // title row keeps its buttons and tint.
-    for (int row = list_window->y + 1;
-         row < list_window->y + list_window->height - 1; ++row) {
-      terminal.draw_text(separator_column, row,
-                         std::u32string(1, U'\u2502'));  // │
-    }
-  }
 
   // The change-overview bar (tkdiff-style): every display row maps into
   // one of the band's rows as bar cells — 1:1 top-aligned when the file
