@@ -1521,9 +1521,15 @@ void paint_pane_chrome(fkcpp::term::Terminal &terminal,
   const diff_colors colors = diff_colors_for(scheme);
   const int bar_x =
       main_window->x + main_window->viewport_width() - OVERVIEW_BAR_WIDTH;
-  // The opaque track: scheme background over the bar columns, all band
-  // rows — covering whatever content scrolls under it.
-  terminal.set_bg_color(scheme.background_colour);
+  // The opaque track: dark grey over the bar columns, all band rows —
+  // covering whatever content scrolls under it. Michael's request
+  // (settled 2026-12-31): the track had NO background colour of its own
+  // (it painted scheme.background_colour, blending into the content), so
+  // the bar read as loose glyphs instead of a strip. The palette's
+  // DARK_GREY gives it a visible identity in every scheme; the diff-tint
+  // glyphs stay legible on it (pale tints on the light scheme, muted
+  // darks carry the dark schemes' marks).
+  terminal.set_bg_color(term::DARK_GREY);
   terminal.set_fg_color(scheme.text_colour);
   terminal.clear_text_attributes();
   for (int row = 0; row < band_rows; ++row) {
