@@ -977,10 +977,9 @@ void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
   // (window-canvas concept Step 2): the WM's blit places the visible
   // slice, so scrolling needs no app work — and unlike the old per-pass
   // paint (which ignored first_visible_row), the canvas model keeps rows
-  // and scroll offset in lockstep by construction. Verdict markers, the
-  // selection highlight and the ellipsis clip all live at content
-  // coordinates; the separator rule is viewport-pinned chrome and rides
-  // paint_pane_chrome instead.
+  // and scroll offset in lockstep by construction. The selection highlight
+  // and the ellipsis clip live at content coordinates; the separator rule
+  // is viewport-pinned chrome and rides paint_pane_chrome instead.
   wm::Window *list_window = set.list_window;
   if (list_window == nullptr) {
     return;  // closed by its button — the pane is gone
@@ -1473,10 +1472,8 @@ void update_screen(io::IoObject &io, term::Terminal &terminal,
   // are drawn on CONTENT change only — everything else between passes is
   // static. Selection moves (the cursor IS the selection) redraw the main
   // canvas and move the list highlight; a band-geometry change redraws
-  // the list (its ellipsis clip width derives from the viewport). Verdict
-  // changes redraw the list where they happen (the label lives in the
-  // row text). The WM's update then clears + blits + paints chrome and
-  // returns the diff.
+  // the list (its ellipsis clip width derives from the viewport). The WM's
+  // update then clears + blits + paints chrome and returns the diff.
   const int selected_index =
       set.list_window != nullptr ? selected_file_index(*set.list_window) : -1;
   if (selected_index != set.drawn_selection_index) {
