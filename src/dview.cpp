@@ -4,9 +4,8 @@
 // repository when git status shows any, else the files touched by HEAD's
 // most recent commit (Michael's ruling 2026-12-25). A file-list pane on
 // the left carries the set; selecting a row shows the file in the main
-// pane with changed lines marked. Per-file verdicts (none/seen/ok/needs-
-// changes) live in a sidecar store under .dview/ — reviewed files are
-// never touched, editing stays out of the tool's scope entirely.
+// pane with changed lines marked. The tool is read-only — reviewed files
+// are never touched, editing stays out of its scope entirely.
 //
 // Usage: dview [PATH]   (PATH = repository root; default is the cwd)
 
@@ -158,37 +157,16 @@ diff_colors diff_colors_for(const wm::colour_scheme &scheme) {
   return {0x5F1010, 0x105F10};
 }
 
-// Per-file review verdicts — the state the sidecar store persists. The
-// cycle is none -> seen -> ok -> needs-changes -> none (keys o/s/c;
-// 'n'/'p' walk the change blocks — settled 2026-12-25).
-enum class verdict { NONE, SEEN, OK, NEEDS_CHANGES };
-
-const char *verdict_label(verdict value) {
-  switch (value) {
-    case verdict::NONE:
-      return "";
-    case verdict::SEEN:
-      return "seen";
-    case verdict::OK:
-      return "ok";
-    case verdict::NEEDS_CHANGES:
-      return "changes!";
-  }
-  return "";
-}
-
 // One file of the review set. `lines` is the AFTER content (working tree
 // for pending changes, HEAD's commit for a committed change set);
 // `before_lines` is empty for added files and filled for modified ones —
-// the LCS diff interleaves them into display rows at paint time. The
-// verdict is the review state.
+// the LCS diff interleaves them into display rows at paint time.
 struct review_file {
   std::string path;                       // repo-relative, as git reports it
   std::vector<std::string> lines;         // after content
   std::vector<std::string> before_lines;  // empty = added file
   bool is_added = false;                  // not in the before tree
   bool is_deleted = false;                // removed: shown from before content
-  verdict review_verdict = verdict::NONE;
   wm::Window *window = nullptr;  // WM observation, may be nulled
 };
 
@@ -237,12 +215,6 @@ std::string run_git(const std::string &repository,
 // changed files -> those changes; otherwise HEAD's most recent commit.
 // Throws when the path is not a git repository or git fails.
 review_set resolve_review_set(const std::string &path_argument);
-
-// The sidecar store: .dview/review-state inside the repository. Load reads
-// verdicts keyed by repo-relative path; save writes them back. Failures
-// never kill the run — review state is best-effort, the files are sacred.
-void load_review_state(review_set &set);
-void save_review_state(const review_set &set);
 
 // One row of the interleaved diff display: ' ' context, '-' removed
 // (before content), '+' added/changed (after content). after_number is
@@ -306,17 +278,16 @@ void build_review_layout(wm::WindowManager &wm, review_set &set,
                          const term::Terminal &terminal);
 
 // Draw the file list into the list window's canvas — one row per
-// review-set entry at its content row, with verdict markers and selection
-// highlight (the WM's blit places the visible slice; scrolling needs no
-// app work). Called on content change (verdict keys, load) and when the
-// band geometry changed underneath (resize hook in update_screen).
+// review-set entry at its content row, with selection highlight (the
+// WM's blit places the visible slice; scrolling needs no app work).
+// Called on content change (load) and when the band geometry changed
+// underneath (resize hook in update_screen).
 void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set);
 
 // Draw the selected file's diff into the main window's canvas — the
 // interleaved display rows at their content rows: context plain, removed
 // on red, added/changed on green; gutter numbers, LSP semantic tokens and
-// lexical accents ride along. Called on selection change, verdict change
-// (the label shifts row widths) and load.
+// lexical accents ride along. Called on selection change and load.
 void draw_main_content_into_canvas(wm::WindowManager &wm,
                                    review_set &set);
 
@@ -328,7 +299,7 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
 void paint_pane_chrome(term::Terminal &terminal,
                        const wm::WindowManager &wm, review_set &set);
 
-// The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
+// The menu bar: File > Quit, Review > change navigation (n/p), Help > About.
 void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
                      review_set &set);
 
@@ -337,7 +308,7 @@ void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
 void update_screen(io::IoObject &io, term::Terminal &terminal,
                    wm::WindowManager &wm, review_set &set);
 
-// The event loop: get_events → WM routing → app keys (ctrl-q, verdicts,
+// The event loop: get_events → WM routing → app keys (ctrl-q,
 // navigation) → repaint. Never left; errors request termination and keep
 // pumping.
 void run_event_loop(io::IoObject &io, term::Terminal &terminal,
@@ -378,8 +349,6 @@ int main(int argument_count, char **arguments) {
     std::cerr << "dview: nothing to review\n";
     return EXIT_SUCCESS;
   }
-
-  load_review_state(set);
 
   wm::WindowManager wm(terminal);
 
@@ -448,12 +417,9 @@ review_set resolve_review_set(const std::string &path_argument) {
   }
 
   // Michael's default rule: git status shows >= 1 changed file -> those
-  // changes; otherwise HEAD's most recent commit. dview's OWN state store
-  // (.dview/) never counts as a change — a saved verdict must not flip a
-  // clean tree into "pending changes" and block the HEAD fallback. The
-  // decision is therefore made on the PARSED file list, not on the raw
-  // status string: a status listing only .dview/ entries falls through to
-  // HEAD exactly like a clean tree.
+  // changes; otherwise HEAD's most recent commit. The decision is made on
+  // the PARSED file list, not on the raw status string — only real files
+  // count (directories and empty paths never do).
   std::string status = run_git(set.repo_path, {"status", "--porcelain"});
 
   // Parse --porcelain: each line is "XY <path>" where XY are the staged/
@@ -472,11 +438,9 @@ review_set resolve_review_set(const std::string &path_argument) {
       const char index_x = line[0];
       const char index_y = line[1];
       const std::string path = line.substr(3);
-      // Skip dview's own state and directories — only real files to
-      // review. A counted non-skipped entry sets pending_changes.
-      if (path.rfind(".dview/", 0) == 0) {
-        // dview state: never review content, never a "change".
-      } else if (!path.empty() && path.back() != '/') {
+      // Skip directories — only real files to review. A counted entry
+      // sets pending_changes.
+      if (!path.empty() && path.back() != '/') {
         set.pending_changes = true;
         review_file file;
         file.path = path;
@@ -526,9 +490,9 @@ review_set resolve_review_set(const std::string &path_argument) {
       }
     }
   } else {
-    // No pending changes (clean tree, or status listed only .dview/ state):
-    // review HEAD's most recent commit. List the files it touched (git show
-    // --name-only HEAD), then for each, before = HEAD^, after = HEAD.
+    // No pending changes (clean tree): review HEAD's most recent commit.
+    // List the files it touched (git show --name-only HEAD), then for
+    // each, before = HEAD^, after = HEAD.
     set.base_ref = "HEAD";
     const std::string head_files =
         run_git(set.repo_path, {"show", "--name-only", "--format=", "HEAD"});
@@ -542,9 +506,7 @@ review_set resolve_review_set(const std::string &path_argument) {
           line_feed == std::string::npos ? head_files.size() : line_feed;
       const std::string path =
           head_files.substr(line_start, line_end - line_start);
-      // dview's own state is never review content — same rule as the
-      // pending path, even if it was committed by accident.
-      if (!path.empty() && path.rfind(".dview/", 0) != 0) {
+      if (!path.empty()) {
         review_file file;
         file.path = path;
         set.files.push_back(file);
@@ -579,73 +541,6 @@ review_set resolve_review_set(const std::string &path_argument) {
   }
 
   return set;
-}
-
-void load_review_state(review_set &set) {
-  // The sidecar store: .dview/review-state inside the repository. A simple
-  // key=value format, one line per file: "<path> <verdict-enum-int>". Load
-  // is best-effort — a missing or malformed store leaves every verdict at
-  // NONE; the save path recreates the store on exit.
-  const std::string state_path = set.repo_path + "/.dview/review-state";
-  try {
-    const std::string content = posix::load_file(state_path);
-    std::size_t line_start = 0;
-    while (line_start <= content.size()) {
-      const std::size_t line_feed = content.find('\n', line_start);
-      if (line_feed == std::string::npos && line_start >= content.size()) {
-        break;
-      }
-      const std::size_t line_end =
-          line_feed == std::string::npos ? content.size() : line_feed;
-      const std::string line =
-          content.substr(line_start, line_end - line_start);
-      const std::size_t space = line.find(' ');
-      if (space != std::string::npos) {
-        const std::string path = line.substr(0, space);
-        const int verdict_int = std::stoi(line.substr(space + 1));
-        for (review_file &file : set.files) {
-          if (file.path == path && verdict_int >= 0 &&
-              verdict_int <= static_cast<int>(verdict::NEEDS_CHANGES)) {
-            file.review_verdict = static_cast<verdict>(verdict_int);
-          }
-        }
-      }
-      if (line_feed == std::string::npos) {
-        break;
-      }
-      line_start = line_feed + 1;
-    }
-  } catch (const std::exception &) {
-    // A missing or unreadable store is normal on the first run — every
-    // verdict stays NONE, and the save path writes a fresh store.
-  }
-}
-
-void save_review_state(const review_set &set) {
-  // Write .dview/review-state: one line per file with a verdict set (or
-  // every file, for symmetry). Failures log but never kill — the files are
-  // sacred, the state is best-effort.
-  const std::string store_dir = set.repo_path + "/.dview";
-  try {
-    posix::mkdir(store_dir, 0755);
-  } catch (const std::exception &) {
-    // The directory may already exist — make_directory throwing EEXIST is
-    // not a failure for our purposes; the open below will tell us.
-  }
-  const std::string state_path = store_dir + "/review-state";
-  std::string content;
-  for (const review_file &file : set.files) {
-    content += file.path + " " +
-               std::to_string(static_cast<int>(file.review_verdict)) + "\n";
-  }
-  try {
-    posix::save_file(state_path, content);
-  } catch (const std::exception &error) {
-    io::IoObject temp_io;  // local logging for this scope
-    temp_io.enable_logging(1);
-    temp_io.log("dview: cannot save review state: " +
-                std::string(error.what()));
-  }
 }
 
 std::vector<diff_row> compute_display_rows(
@@ -1112,14 +1007,10 @@ void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
   for (int row = 0; row < static_cast<int>(set.files.size()); ++row) {
     const review_file &file = set.files[static_cast<std::size_t>(row)];
 
-    // The row text: indent + path + verdict label, ellipsis-clipped to
-    // the canvas width (long paths end in an ellipsis instead of being
-    // hard-cut at the band edge — the UX the clipping fix settled on).
+    // The row text: indent + path, ellipsis-clipped to the canvas width
+    // (long paths end in an ellipsis instead of being hard-cut at the
+    // band edge — the UX the clipping fix settled on).
     std::string row_text = " " + file.path;
-    const char *label = verdict_label(file.review_verdict);
-    if (label[0] != '\0') {
-      row_text += " [" + std::string(label) + "]";
-    }
     if (row_text.size() > static_cast<std::size_t>(clip_width)) {
       row_text = row_text.substr(0, static_cast<std::size_t>(clip_width - 1)) +
                  "\u2026";
@@ -1150,9 +1041,9 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   // window-canvas concept Step 2: every display row sits at its content
   // row, columns [gutter][text]; the WM's blit places the visible slice
   // and the scroll offsets select which part. The app does NO scroll math
-  // and NO per-pass paint: drawing happens on selection / verdict / load
-  // change only. Context lines plain, removed on red, added/changed on
-  // green (the interleaved display rows); tints adapt to the scheme; LSP
+  // and NO per-pass paint: drawing happens on selection / load change
+  // only. Context lines plain, removed on red, added/changed on green
+  // (the interleaved display rows); tints adapt to the scheme; LSP
   // semantic tokens and lexical accents ride as foreground colours.
   if (set.files.empty() || set.list_window == nullptr) {
     return;  // no selection or no list window — the canvas stays empty
@@ -1558,45 +1449,14 @@ void paint_pane_chrome(term::Terminal &terminal,
 
 void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
                      review_set &set) {
-  // The menu bar: File > Quit, Review > verdict keys (o/s/n), Help > About.
+  // The menu bar: File > Quit, Review > navigation (n/p), Help > About.
   wm.add_menu("File", {{"Quit application (ctrl-q)",
                         [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu(
       "Review",
       {{"Next change (n)", [&set] { jump_selected_file_to_diff(set, 1); }},
-       {"Previous change (p)", [&set] { jump_selected_file_to_diff(set, -1); }},
-       {"Mark seen (o)",
-        [&wm, &set] {
-          const int selected_index = selected_file_index(*set.list_window);
-          if (selected_index >= 0 &&
-              selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
-                verdict::SEEN;
-            save_review_state(set);
-            draw_file_list_into_canvas(wm, set);  // the label lives in the row
-          }
-        }},
-       {"Mark ok (s)",
-        [&wm, &set] {
-          const int selected_index = selected_file_index(*set.list_window);
-          if (selected_index >= 0 &&
-              selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
-                verdict::OK;
-            save_review_state(set);
-            draw_file_list_into_canvas(wm, set);  // the label lives in the row
-          }
-        }},
-       {"Mark needs-changes (c)", [&wm, &set] {
-          const int selected_index = selected_file_index(*set.list_window);
-          if (selected_index >= 0 &&
-              selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
-                verdict::NEEDS_CHANGES;
-            save_review_state(set);
-            draw_file_list_into_canvas(wm, set);  // the label lives in the row
-          }
-        }}});
+       {"Previous change (p)",
+        [&set] { jump_selected_file_to_diff(set, -1); }}});
   wm.add_menu("Help", {{"About", [&wm] {
                           wm.open_dialog(wm::Dialog{
                               "About",
@@ -1666,37 +1526,7 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
         }
         const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
         if (key_event->code == term::KC::CTRL_Q) {
-          save_review_state(set);  // persist verdicts on exit
-          io.exit(EXIT_SUCCESS);   // request only: the loop keeps pumping
-        } else if (key_event->code == 'o') {
-          const int selected_index = selected_file_index(*set.list_window);
-          if (selected_index >= 0 &&
-              selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
-                verdict::SEEN;
-            save_review_state(set);
-            draw_file_list_into_canvas(wm, set);  // the label lives in the row
-          }
-        } else if (key_event->code == 's') {
-          const int selected_index = selected_file_index(*set.list_window);
-          if (selected_index >= 0 &&
-              selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
-                verdict::OK;
-            save_review_state(set);
-            draw_file_list_into_canvas(wm, set);  // the label lives in the row
-          }
-        } else if (key_event->code == 'c') {
-          // Needs-changes verdict — the key moved from 'n' when 'n'
-          // became next-diff (settled 2026-12-25).
-          const int selected_index = selected_file_index(*set.list_window);
-          if (selected_index >= 0 &&
-              selected_index < static_cast<int>(set.files.size())) {
-            set.files[static_cast<std::size_t>(selected_index)].review_verdict =
-                verdict::NEEDS_CHANGES;
-            save_review_state(set);
-            draw_file_list_into_canvas(wm, set);  // the label lives in the row
-          }
+          io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
         } else if (key_event->code == 'n' || key_event->code == 'p') {
           // Next / previous change block in the selected file.
           jump_selected_file_to_diff(set, key_event->code == 'n' ? 1 : -1);

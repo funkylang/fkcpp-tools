@@ -1,6 +1,2 @@
 # Build output (the Makefile's bin/ target).
 bin/
-
-# dview's review-state store (sidecar verdicts; never review content —
-# the tool excludes it from review-set resolution too).
-.dview/
