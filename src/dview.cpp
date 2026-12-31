@@ -39,23 +39,6 @@ namespace {
 // colour sets (no scheme adaptation), and so do we.
 constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
 
-// The file-list pane's width: computed from the terminal width.
-// A small fraction (1/4) keeps it a navigation aid while giving the main
-// pane the space. Clamped to [15, 30] so it stays usable on narrow screens
-// and doesn't dominate wide ones.
-int compute_list_pane_width(int terminal_width) {
-  int quarter = terminal_width / 4;
-  return std::clamp(quarter, 15, 30);
-}
-
-// The selection's 0-based index into the review set, derived from the list
-// window's cursor (1-based logical content coordinates, Funky parity). The
-// single read path every consumer uses — the main pane never trusts a
-// stale copy of it. Declared after review_set (below); defined near the
-// paint functions.
-struct review_set;
-int selected_file_index(const fkcpp::wm::Window &list_window);
-
 // The change-overview bar (tkdiff-style): a thin strip at the right edge
 // of the main pane where changed regions show as coloured blocks — one
 // block per change location across the WHOLE file, so density and position
@@ -70,6 +53,48 @@ constexpr int OVERVIEW_BAR_WIDTH = 2;
 constexpr char32_t BAR_FULL_BLOCK = U'\u2588';  // █
 constexpr char32_t BAR_UPPER_HALF = U'\u2580';  // ▀
 constexpr char32_t BAR_LOWER_HALF = U'\u2584';  // ▄
+
+// The main pane's minimum text width (settled 2026-12-31 — Michael: at
+// terminal width >= 116 an 80-character line must display without a
+// horizontal scrollbar). The main pane's chrome beyond the text: the
+// vertical scrollbar reserves 2 columns, the change-overview bar covers
+// OVERVIEW_BAR_WIDTH more, and the line-number gutter takes
+// digits(lines)+1 — reserved here at MAX_LINE_NUMBER_GUTTER so the
+// guarantee holds for any file up to six-digit line counts.
+constexpr int MAIN_PANE_MIN_TEXT_WIDTH = 80;
+constexpr int MAX_LINE_NUMBER_GUTTER = 7;
+constexpr int VSCROLLBAR_RESERVED_WIDTH = 2;
+
+// The file-list pane's width: computed from the terminal width.
+// A small fraction (1/4) keeps it a navigation aid while giving the main
+// pane the space. Clamped to [15, 30] so it stays usable on narrow screens
+// and doesn't dominate wide ones. On terminals too narrow for the full
+// fraction AND the main pane's minimum text width, the fraction yields:
+// the list shrinks (floor 15) so an 80-column line still fits without a
+// horizontal scrollbar — the ruling that settles narrow-screen priority.
+int compute_list_pane_width(int terminal_width) {
+  int quarter = terminal_width / 4;
+  int main_pane_need = MAIN_PANE_MIN_TEXT_WIDTH + VSCROLLBAR_RESERVED_WIDTH +
+                       OVERVIEW_BAR_WIDTH + MAX_LINE_NUMBER_GUTTER +
+                       1;  // the WM's pane gutter between the columns
+  int cap = terminal_width - main_pane_need;
+  if (cap >= 15) {
+    // The guarantee is reachable with a usable list: the fraction yields
+    // to the cap, still inside the settled [15, 30] band.
+    return std::clamp(std::min(quarter, cap), 15, 30);
+  }
+  // Too narrow for the guarantee at any usable list width: the ruling's
+  // territory ends — keep the settled [15, 30] distribution unchanged.
+  return std::clamp(quarter, 15, 30);
+}
+
+// The selection's 0-based index into the review set, derived from the list
+// window's cursor (1-based logical content coordinates, Funky parity). The
+// single read path every consumer uses — the main pane never trusts a
+// stale copy of it. Declared after review_set (below); defined near the
+// paint functions.
+struct review_set;
+int selected_file_index(const fkcpp::wm::Window &list_window);
 
 // Color theme for semantic tokens. Maps LEGEND NAMES (the server's type
 // vocabulary — indices are server-specific) to terminal colors; names not
