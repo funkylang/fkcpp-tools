@@ -2578,6 +2578,16 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
                 close_find_field(wm, set);
                 break;
               }
+              // A NEW string resets the match anchor: the old match
+              // belongs to the OLD string, and keeping it would start the
+              // scan past it — skipping every earlier occurrence of the
+              // new one (self-review 2027-01-01, finding 1). Same-string
+              // repeats keep their anchor; that is what cycling is for.
+              if (set.find.field.text() != set.find.search_text) {
+                set.find.match_row = -1;
+                set.find.match_column = -1;
+                set.find.match_length = 0;
+              }
               set.find.search_text = set.find.field.text();
               set.find.has_search_string = true;
               const bool forwards =

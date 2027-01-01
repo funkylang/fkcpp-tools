@@ -77,6 +77,21 @@ def make_fixture():
                 "appended tail line\n")
     with open(os.path.join(d, "zzz_other.txt"), "a") as f:
         f.write("modified in the worktree\n")
+    # The anchor-reset fixture (self-review finding 1): a string whose
+    # ONLY occurrences sit ABOVE the first MARKER_TOKEN. After a search
+    # lands on a marker, searching this string must scan from the view
+    # top — a stale anchor would skip its early occurrence. The replace
+    # runs BEFORE the commit: the committed base carries EARLY_TOKEN at
+    # line 5, so it is CONTEXT in the worktree diff (a committed string,
+    # not a change) — and the appended size_state lines still land the
+    # pre-8c2 search's anchor near the END of the file.
+    with open(os.path.join(d, "target.txt"), "r+") as f:
+        content = f.read()
+        f.seek(0)
+        f.write(content.replace("filler line 005",
+                                "EARLY_TOKEN filler line 005"))
+        f.truncate()
+    git("commit", "-qam", "base with the early token")
     return d
 
 
@@ -301,6 +316,23 @@ def main():
     check(bar_title_row(r) == -1, "RETURN after completion closes the bar")
     check(any("size_state_counter += size_state;" in row for row in r),
           "the completed string finds its line")
+
+    # 8c2. A NEW search string resets the match anchor (self-review
+    #      finding 1): the live match belongs to the OLD string — keeping
+    #      it would start the scan past it and skip every EARLIER
+    #      occurrence of the new one. Sequence: land on MARKER_TOKEN
+    #      (line 40, anchor set), then search EARLY_TOKEN whose only
+    #      occurrence sits at line 5 — ABOVE the anchor. Correct: the
+    #      scan starts from the view top and lands on line 5. Stale
+    #      anchor: the scan starts past line 40 and finds nothing.
+    send(KEY_CTRL_F)
+    send(KEY_BACKSPACE * 30)
+    send(b"EARLY_TOKEN")
+    send(KEY_RETURN, wait=0.9)
+    r = rows()
+    check(any("EARLY_TOKEN filler line 005" in row for row in r),
+          "a new string scans from the top — the stale anchor is gone "
+          "(the early occurrence lands, not a later one or nothing)")
 
     # 8d. Window switching — TAB/SHIFT-TAB cycle the COMPLETE circle
     #     through all windows (Michael's ruling, 2027-01-01). The desktop
