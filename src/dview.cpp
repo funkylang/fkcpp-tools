@@ -176,9 +176,11 @@ enum class app_command {
   FIND_OPEN,
   FIND_NEXT,
   FIND_PREVIOUS,
-  FIND_START_FORWARDS,  // field mode: RETURN or CTRL_N
-  FIND_START_BACKWARDS, // field mode: CTRL_P
-  FIND_CANCEL,          // field mode: ESC
+  FIND_START_FORWARDS,  // find bar: RETURN or CTRL_N
+  FIND_START_BACKWARDS, // find bar: CTRL_P
+  CANCEL_INPUT_BAR,     // either bar: ESC cancels; the string lives on
+  GO_TO_LINE_OPEN,      // normal mode: CTRL_G opens the bar
+  GO_TO_LINE_JUMP,      // go-to bar: RETURN fires the jump
 };
 
 // Normal mode — TEDI/otedi's control bindings plus dview's existing keys.
@@ -191,6 +193,7 @@ const std::map<term::Key, app_command> NORMAL_MODE_BINDINGS = {
     {term::KC::CTRL_F, app_command::FIND_OPEN},
     {term::KC::CTRL_N, app_command::FIND_NEXT},
     {term::KC::CTRL_P, app_command::FIND_PREVIOUS},
+    {term::KC::CTRL_G, app_command::GO_TO_LINE_OPEN},
 };
 
 // Field mode — otedi's search-bar table (otedi.fky:498-507): RETURN and
@@ -200,7 +203,16 @@ const std::map<term::Key, app_command> FIELD_MODE_BINDINGS = {
     {term::KC::RETURN, app_command::FIND_START_FORWARDS},
     {term::KC::CTRL_N, app_command::FIND_START_FORWARDS},
     {term::KC::CTRL_P, app_command::FIND_START_BACKWARDS},
-    {term::KC::ESCAPE, app_command::FIND_CANCEL},
+    {term::KC::ESCAPE, app_command::CANCEL_INPUT_BAR},
+};
+
+// Go-to-line bar — TEDI's GO_TO_BAR table (new_tedi editor.fky:2556-2557):
+// RETURN fires the jump, ESCAPE cancels. The same one-line shape as the
+// find bar; the two bars never open at once (each owns the keyboard while
+// open, so the other's opener is unreachable).
+const std::map<term::Key, app_command> GO_TO_LINE_FIELD_BINDINGS = {
+    {term::KC::RETURN, app_command::GO_TO_LINE_JUMP},
+    {term::KC::ESCAPE, app_command::CANCEL_INPUT_BAR},
 };
 
 app_command command_for_key(const std::map<term::Key, app_command> &bindings,
@@ -253,6 +265,13 @@ struct review_set {
   wm::Pane *main_pane = nullptr;
   find_state find;                        // the search state (above)
   wm::Window *find_bar_window = nullptr;  // WM observation, may be nulled
+  // The go-to-line bar (TEDI's GO_TO_BAR): the same one-line shape as the
+  // find bar with its own field widget and window — the two bars never
+  // open at once (each owns the keyboard while open). No history: Michael's
+  // "no search history" ruling covers TEDI's go_to_history lines too.
+  bool goto_field_open = false;
+  wm::text_editor goto_field;
+  wm::Window *goto_bar_window = nullptr;  // WM observation, may be nulled
   std::unique_ptr<lsp::Client>
       lsp_client;  // LSP client for semantic tokens
   std::map<std::string, std::vector<lsp::SemanticToken>>
@@ -384,6 +403,17 @@ void paint_find_match_highlight(review_set &set);
 // the scheme's colours, redrawn on every keystroke (the canvas IS the
 // window's content — the WM blits it).
 void draw_find_field_canvas(wm::WindowManager &wm, review_set &set);
+
+// The go-to-line bar (TEDI's go_to_line, new_tedi editor.fky:2580): the
+// same one-line lifecycle as the find bar. run_goto_line_command takes the
+// field's number as the GUTTER's after-file line number, clamps out-of-
+// range requests to the first/last numbered row, reports "Invalid line
+// no.!" for non-numeric input (new_tedi's message), and lands band-top
+// exactly like a find match.
+void open_goto_line_field(wm::WindowManager &wm, review_set &set);
+void close_goto_line_field(wm::WindowManager &wm, review_set &set);
+void run_goto_line_command(wm::WindowManager &wm, review_set &set);
+void draw_goto_field_canvas(wm::WindowManager &wm, review_set &set);
 
 // The viewport-pinned chrome the canvases cannot carry: the list pane's
 // separator rule and the main pane's change-overview bar. Painted
@@ -1615,6 +1645,130 @@ void draw_find_field_canvas(wm::WindowManager &wm, review_set &set) {
                         std::max(1, bar.viewport_width()));
 }
 
+// Open the go-to-line bar: TEDI's GO_TO_BAR shape — a regular one-text-
+// line window in the main pane (create_window SIZE = 1), fixed height via
+// the arming operation, the shared text_editor widget as content, focus on
+// it. The field starts EMPTY (no history — Michael's ruling covers TEDI's
+// go_to_history lines too); RETURN fires, ESC cancels.
+void open_goto_line_field(wm::WindowManager &wm, review_set &set) {
+  if (set.goto_field_open || set.main_pane == nullptr) {
+    return;  // already open (or no main pane to host the bar)
+  }
+  wm::Window &bar = wm.create_window(*set.main_pane, "Go to line");
+  wm.set_fixed_content_rows(bar, 1);
+  set.goto_bar_window = &bar;
+  bar.on_close = [&set] {
+    // The CLOSE button can destroy the bar under the app's feet — the
+    // observation nulls and the bar mode ends.
+    set.goto_bar_window = nullptr;
+    set.goto_field_open = false;
+  };
+  draw_goto_field_canvas(wm, set);
+  wm.focus_window(bar);
+  set.goto_field_open = true;
+}
+
+void close_goto_line_field(wm::WindowManager &wm, review_set &set) {
+  if (!set.goto_field_open) {
+    return;
+  }
+  set.goto_field_open = false;
+  if (set.goto_bar_window != nullptr) {
+    // close_window does NOT fire on_close — the app nulls its own
+    // observation here (the find bar's comment carries the rule).
+    wm.close_window(*set.goto_bar_window);
+    set.goto_bar_window = nullptr;
+  }
+}
+
+// Jump to the requested line — TEDI's go_to_line (new_tedi editor.fky:
+// 2580) adapted to dview's review view. The number is the GUTTER's
+// after-file line number: context/added rows carry it, removed rows have
+// no number of their own, so a request landing in their range takes the
+// next numbered row (deleted file = none numbered → the first row). Out-
+// of-range numbers clamp to the first/last numbered row (editor
+// convention; TEDI's goto_xy clamps too). Non-numeric input reports
+// "Invalid line no.!" — new_tedi's message verbatim; EMPTY input never
+// reaches here (the dispatch treats it as a plain close, otedi's rule).
+// The landing puts the target at the band top, exactly like a find match.
+void run_goto_line_command(wm::WindowManager &wm, review_set &set) {
+  const std::string input = set.goto_field.text();
+  if (input.empty()) {
+    return;  // defensive: the dispatch closes on empty before firing
+  }
+  bool all_digits = true;
+  for (const char ch : input) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (!all_digits) {
+    wm.show_message(0, 5, "Invalid line no.!");
+    return;
+  }
+  const int requested = std::atoi(input.c_str());
+
+  const std::vector<diff_row> rows = selected_file_display_rows(set);
+  if (rows.empty() || set.main_window == nullptr) {
+    return;
+  }
+
+  // The numbered rows and the exact match (if the number exists in the
+  // gutter at all).
+  int first_numbered = -1;
+  int last_numbered = -1;
+  int target = -1;
+  for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+    const int number = rows[static_cast<std::size_t>(i)].after_number;
+    if (number <= 0) {
+      continue;  // a removed row — no gutter number of its own
+    }
+    if (first_numbered < 0) {
+      first_numbered = i;
+    }
+    last_numbered = i;
+    if (target < 0 && number == requested) {
+      target = i;
+    }
+  }
+  if (target < 0) {
+    // Out of range: clamp to the nearest numbered row (editor convention).
+    if (first_numbered < 0) {
+      target = 0;  // nothing numbered (a deleted file) — the first row
+    } else if (requested < rows[static_cast<std::size_t>(first_numbered)]
+                                             .after_number) {
+      target = first_numbered;
+    } else {
+      target = last_numbered;
+    }
+  }
+
+  // Land band-top on the target — the same clamp floor run_find_command
+  // uses (a match near the file end keeps the viewport full).
+  const int band_rows = set.main_window->viewport_height();
+  const int max_first_row = std::max(
+      1, static_cast<int>(rows.size()) - std::max(1, band_rows) + 1);
+  set.main_window->first_visible_row =
+      std::clamp(target + 1, 1, max_first_row);
+}
+
+// The go-to bar's canvas: the widget's line at the bar's content origin
+// in the scheme's colours — the find field's drawing, bar for bar.
+void draw_goto_field_canvas(wm::WindowManager &wm, review_set &set) {
+  if (set.goto_bar_window == nullptr) {
+    return;
+  }
+  wm::Window &bar = *set.goto_bar_window;
+  const wm::colour_scheme &scheme = wm.current_colour_scheme();
+  bar.set_content_size(std::max(1, bar.viewport_width()), 1);
+  bar.canvas.set_bg_color(scheme.background_colour);
+  bar.canvas.set_fg_color(scheme.text_colour);
+  bar.canvas.clear_text_attributes();
+  bar.canvas.clear();
+  set.goto_field.render(bar.canvas, 0, 0, std::max(1, bar.viewport_width()));
+}
+
 void paint_pane_chrome(term::Terminal &terminal,
                        const wm::WindowManager &wm, review_set &set) {
   // The viewport-pinned chrome the content canvases cannot carry: it
@@ -1777,7 +1931,9 @@ void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
       {{"Next change (n)", [&set] { jump_selected_file_to_diff(set, 1); }},
        {"Previous change (p)",
         [&set] { jump_selected_file_to_diff(set, -1); }},
-       {"Find (ctrl-f)", [&wm, &set] { open_find_field(wm, set); }}});
+       {"Find (ctrl-f)", [&wm, &set] { open_find_field(wm, set); }},
+       {"Go to line (ctrl-g)",
+        [&wm, &set] { open_goto_line_field(wm, set); }}});
   wm.add_menu("Help", {{"About", [&wm] {
                           wm.open_dialog(wm::Dialog{
                               "About",
@@ -1806,10 +1962,13 @@ void update_screen(io::IoObject &io, term::Terminal &terminal,
       set.list_window->viewport_width() != set.drawn_list_band_width) {
     draw_file_list_into_canvas(wm, set);
   }
-  // The find bar's canvas follows the viewport width while open (a resize
-  // re-clips the widget's line; typing redraws at its key site too).
+  // The input bars' canvases follow the viewport width while open (a
+  // resize re-clips the widget's line; typing redraws at its key site).
   if (set.find.field_open) {
     draw_find_field_canvas(wm, set);
+  }
+  if (set.goto_field_open) {
+    draw_goto_field_canvas(wm, set);
   }
 
   std::string output = wm.update();
@@ -1839,13 +1998,20 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
       io.handle_events(events);       // runs the read->key transform in place
 
       for (auto &event : events) {
-        if (set.find.field_open && event->type == io::key_event_type) {
-          // Field mode: the app owns the keyboard while the bar is open
-          // (TEDI's bar window) — commands dispatch FIRST from the field
+        if ((set.find.field_open || set.goto_field_open) &&
+            event->type == io::key_event_type) {
+          // Input-bar mode: the app owns the keyboard while a bar is open
+          // (TEDI's bar windows) — commands dispatch FIRST from that bar's
           // table, then the widget takes the rest; every other key is
-          // swallowed. Mouse events still route to the WM below.
+          // swallowed. Mouse events still route to the WM below. The two
+          // bars never open at once, so one branch serves both.
+          const bool find_bar = set.find.field_open;
           const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
-          switch (command_for_key(FIELD_MODE_BINDINGS, key_event->code)) {
+          const auto &bindings =
+              find_bar ? FIELD_MODE_BINDINGS : GO_TO_LINE_FIELD_BINDINGS;
+          wm::text_editor &field =
+              find_bar ? set.find.field : set.goto_field;
+          switch (command_for_key(bindings, key_event->code)) {
             case app_command::FIND_START_FORWARDS:
             case app_command::FIND_START_BACKWARDS: {
               // otedi's empty-bar rule (:3258): RETURN on an empty line
@@ -1863,12 +2029,31 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
               run_find_command(wm, set, forwards);
               break;
             }
-            case app_command::FIND_CANCEL:
-              close_find_field(wm, set);  // ESC cancels; string lives on
+            case app_command::GO_TO_LINE_JUMP: {
+              // otedi's rule for the go-to bar too: an empty line just
+              // closes; a number jumps (invalid reports inside).
+              if (set.goto_field.text().empty()) {
+                close_goto_line_field(wm, set);
+                break;
+              }
+              close_goto_line_field(wm, set);  // the bar closes when it fires
+              run_goto_line_command(wm, set);
+              break;
+            }
+            case app_command::CANCEL_INPUT_BAR:
+              if (find_bar) {
+                close_find_field(wm, set);  // ESC cancels; string lives on
+              } else {
+                close_goto_line_field(wm, set);
+              }
               break;
             default:
-              if (set.find.field.apply_key(*key_event)) {
-                draw_find_field_canvas(wm, set);  // the line follows typing
+              if (field.apply_key(*key_event)) {
+                if (find_bar) {
+                  draw_find_field_canvas(wm, set);  // the line follows typing
+                } else {
+                  draw_goto_field_canvas(wm, set);
+                }
               }
               break;
           }
@@ -1898,6 +2083,9 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
             break;
           case app_command::FIND_OPEN:
             open_find_field(wm, set);
+            break;
+          case app_command::GO_TO_LINE_OPEN:
+            open_goto_line_field(wm, set);
             break;
           case app_command::FIND_NEXT:
             run_find_command(wm, set, true);
