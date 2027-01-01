@@ -27,11 +27,15 @@ install: all
 	install -d $(DESTDIR)/usr/local/bin
 	install -m 755 bin/dview $(DESTDIR)/usr/local/bin/dview
 	install -m 755 bin/text_viewer $(DESTDIR)/usr/local/bin/text_viewer
+	install -d $(DESTDIR)/usr/local/share/dview/languages
+	install -m 644 config/*.conf $(DESTDIR)/usr/local/share/dview/languages/
 	@echo "Installed dview and text_viewer to $(DESTDIR)/usr/local/bin"
+	@echo "Installed language configs to $(DESTDIR)/usr/local/share/dview/languages"
 
 uninstall:
 	rm -f $(DESTDIR)/usr/local/bin/dview
 	rm -f $(DESTDIR)/usr/local/bin/text_viewer
+	rm -f $(DESTDIR)/usr/local/share/dview/languages/*.conf
 	@echo "Uninstalled dview and text_viewer from $(DESTDIR)/usr/local/bin"
 
 bin:

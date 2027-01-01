@@ -645,21 +645,26 @@ review_set resolve_review_set_or_fail(const std::string &path_argument,
   }
 }
 
-// The config directories in load order — packaged defaults first, user
-// config second (a later tier's claim on an extension overwrites an
-// earlier one: the user always wins). Both tiers come from the environment
-// for now: DVIEW_PACKAGED_LANGUAGES_DIR names the packaged defaults
-// (unset = no packaged tier — the dev tree has no install layout yet; the
-// repo's config/ directory holds the default files), and the user tier is
-// XDG ($XDG_CONFIG_HOME/dview/languages, else ~/.config/dview/languages)
-// with DVIEW_LANGUAGES_DIR overriding it for tests and probes — a probe
-// must never touch the real user config.
+// The config directories in load order — packaged tiers first, user
+// config last (a later tier's claim on an extension overwrites an earlier
+// one: the user always wins). Tier 1: DVIEW_PACKAGED_LANGUAGES_DIR when
+// set (the dev tree points it at the repo's config/ directory; tests and
+// probes use it too). Tier 2: the SYSTEM install layout — the same PREFIX
+// the Makefile installs binaries to, so `make install` also plants the
+// default .conf files for every user of the machine. Tier 3: the XDG user
+// config ($XDG_CONFIG_HOME/dview/languages, else ~/.config/dview/
+// languages), with DVIEW_LANGUAGES_DIR overriding it — a probe must never
+// touch the real user config. A tier that does not exist is skipped.
+constexpr const char *SYSTEM_LANGUAGES_DIR =
+    "/usr/local/share/dview/languages";
+
 std::vector<std::string> language_config_directories() {
   std::vector<std::string> directories;
   const char *packaged = getenv("DVIEW_PACKAGED_LANGUAGES_DIR");
   if (packaged != nullptr && *packaged != '\0') {
     directories.push_back(packaged);
   }
+  directories.push_back(SYSTEM_LANGUAGES_DIR);
   const char *user_override = getenv("DVIEW_LANGUAGES_DIR");
   if (user_override != nullptr && *user_override != '\0') {
     directories.push_back(user_override);
