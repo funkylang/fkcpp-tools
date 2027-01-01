@@ -292,6 +292,11 @@ struct review_set {
   wm::Window *goto_bar_window = nullptr;  // WM observation, may be nulled
   std::unique_ptr<lsp::Client>
       lsp_client;  // LSP client for semantic tokens
+  // Per-language dispatch, loaded once per session from the config files
+  // (lsp::load_language_configs): extension -> server spec. The index is
+  // dview's ONLY language knowledge — no tables, no keyword lists; a file
+  // whose extension matches no config renders plain text.
+  std::map<std::string, lsp::language_config> language_index;
   // The semantic-token cache keys by (target selector, path) — the same
   // lesson as the view memory and walk state: the same path under
   // different commits is different CONTENT, and a bare-path key would
@@ -404,6 +409,12 @@ void bring_up_terminal(io::IoObject &io,
 // failure reports through the message line + log and exits cleanly.
 review_set resolve_review_set_or_fail(const std::string &path_argument,
                                       io::IoObject &io);
+
+// The per-language dispatch data: load the config files into the session
+// index once (startup). Warnings go to the log channel; a missing config
+// directory or a bad file never stops the run — those extensions simply
+// render plain.
+void load_language_dispatch(review_set &set, io::IoObject &io);
 
 // Build the two-pane layout: split the root vertically (list left, main
 // right), create both windows, wire close notifications. The list window
@@ -546,6 +557,10 @@ int main(int argument_count, char **arguments) {
     return EXIT_SUCCESS;
   }
 
+  // Per-language dispatch: the config files load once per session (a
+  // review run never reloads them); warnings surface on the log channel.
+  load_language_dispatch(set, io);
+
   wm::WindowManager wm(terminal);
 
   build_review_layout(wm, set, terminal);
@@ -627,6 +642,49 @@ review_set resolve_review_set_or_fail(const std::string &path_argument,
   } catch (const std::exception &error) {
     io.log(std::string("dview: review set resolution failed: ") + error.what());
     throw;  // let main handle the exit
+  }
+}
+
+// The config directories in load order — packaged defaults first, user
+// config second (a later tier's claim on an extension overwrites an
+// earlier one: the user always wins). Both tiers come from the environment
+// for now: DVIEW_PACKAGED_LANGUAGES_DIR names the packaged defaults
+// (unset = no packaged tier — the dev tree has no install layout yet; the
+// repo's config/ directory holds the default files), and the user tier is
+// XDG ($XDG_CONFIG_HOME/dview/languages, else ~/.config/dview/languages)
+// with DVIEW_LANGUAGES_DIR overriding it for tests and probes — a probe
+// must never touch the real user config.
+std::vector<std::string> language_config_directories() {
+  std::vector<std::string> directories;
+  const char *packaged = getenv("DVIEW_PACKAGED_LANGUAGES_DIR");
+  if (packaged != nullptr && *packaged != '\0') {
+    directories.push_back(packaged);
+  }
+  const char *user_override = getenv("DVIEW_LANGUAGES_DIR");
+  if (user_override != nullptr && *user_override != '\0') {
+    directories.push_back(user_override);
+    return directories;
+  }
+  const char *xdg_config_home = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  std::string base;
+  if (xdg_config_home != nullptr && *xdg_config_home != '\0') {
+    base = xdg_config_home;
+  } else if (home != nullptr && *home != '\0') {
+    base = std::string(home) + "/.config";
+  } else {
+    return directories;  // nowhere to look: plain text everywhere
+  }
+  directories.push_back(base + "/dview/languages");
+  return directories;
+}
+
+void load_language_dispatch(review_set &set, io::IoObject &io) {
+  std::vector<std::string> warnings;
+  set.language_index =
+      lsp::load_language_configs(language_config_directories(), warnings);
+  for (const std::string &warning : warnings) {
+    io.log("dview: config: " + warning);
   }
 }
 
@@ -1350,33 +1408,55 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   const std::vector<diff_row> rows =
       compute_display_rows(file.before_lines, file.lines);
 
-  // Request semantic tokens for this file if not cached. The cache key
+  // Request semantic tokens for this file if not cached — the server
+  // comes from the config index keyed by the file's extension; no match
+  // means plain text: no client, no server, honest fallback. The cache key
   // carries the selected target: the same path under another commit is
   // different content (self-review 2027-01-01).
+  const std::string extension = lsp::normalized_extension_of(file.path);
+  const auto config_it = set.language_index.find(extension);
+  const lsp::language_config *active_config =
+      (config_it == set.language_index.end()) ? nullptr : &config_it->second;
+
   std::vector<lsp::SemanticToken> *tokens_ptr = nullptr;
   const session_state_key token_key = state_key_for(set, file.path);
   auto cache_it = set.token_cache.find(token_key);
   if (cache_it == set.token_cache.end()) {
-    // Not cached — request from LSP.
-    if (!set.lsp_client) {
-      set.lsp_client = std::make_unique<lsp::Client>();
-    }
-    std::string language = lsp::detect_language(file.path);
     std::string full_path = set.repo_path + "/" + file.path;
     std::string content;
     for (const auto &line : file.lines) {
       content += line + "\n";
     }
-    try {
-      std::vector<lsp::SemanticToken> tokens =
-          set.lsp_client->request_semantic_tokens(language, full_path, content);
-      cache_it = set.token_cache.emplace(token_key, std::move(tokens)).first;
-    } catch (const std::exception &) {
-      // LSP failed — cache empty tokens, continue without highlighting.
+    if (active_config == nullptr) {
+      // No config names a server for this extension — cache "no tokens".
       cache_it =
           set.token_cache
               .emplace(token_key, std::vector<lsp::SemanticToken>{})
               .first;
+    } else {
+      // Not cached — request from the configured server. The server key
+      // derives from the config's command + args: two configs sharing a
+      // binary share one process.
+      if (!set.lsp_client) {
+        set.lsp_client = std::make_unique<lsp::Client>();
+      }
+      std::string server_key = active_config->command;
+      for (const std::string &arg : active_config->args) {
+        server_key += "|" + arg;
+      }
+      try {
+        std::vector<lsp::SemanticToken> tokens =
+            set.lsp_client->request_semantic_tokens(
+                server_key, *active_config, full_path, content);
+        cache_it =
+            set.token_cache.emplace(token_key, std::move(tokens)).first;
+      } catch (const std::exception &) {
+        // LSP failed — cache empty tokens, continue without highlighting.
+        cache_it =
+            set.token_cache
+                .emplace(token_key, std::vector<lsp::SemanticToken>{})
+                .first;
+      }
     }
   }
   tokens_ptr = &cache_it->second;
@@ -1392,9 +1472,13 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   // types are uninterpretable and nothing gets coloured. Unmapped names
   // stay the scheme's text colour.
   std::vector<uint32_t> type_colors;
-  if (set.lsp_client) {
+  if (active_config != nullptr && set.lsp_client) {
+    std::string legend_key = active_config->command;
+    for (const std::string &arg : active_config->args) {
+      legend_key += "|" + arg;
+    }
     const std::vector<std::string> &legend =
-        set.lsp_client->token_legend(lsp::detect_language(file.path));
+        set.lsp_client->token_legend(legend_key);
     for (const std::string &name : legend) {
       uint32_t color = scheme.text_colour;
       if (name == "comment") {

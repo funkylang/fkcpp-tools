@@ -186,6 +186,12 @@ def main():
         fcntl.ioctl(0, termios.TIOCSWINSZ,
                     struct.pack("HHHH", ROWS, COLS, 0, 0))
         os.environ["TERM"] = "xterm-256color"
+        # The packaged config tier runs clangd on the fixture: semantic
+        # tokens flow as foreground colours while the pin demands ZERO
+        # text attributes — the negative pin gets stronger, not weaker.
+        os.environ["DVIEW_PACKAGED_LANGUAGES_DIR"] = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "config")
+        os.environ.pop("DVIEW_LANGUAGES_DIR", None)
         os.chdir(fixture)
         os.execv(DVIEW, ["dview"])
         os._exit(127)

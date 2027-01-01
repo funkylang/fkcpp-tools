@@ -89,6 +89,11 @@ def main():
         fcntl.ioctl(0, termios.TIOCSWINSZ,
                     struct.pack("HHHH", ROWS, COLS, 0, 0))
         os.environ["TERM"] = "xterm-256color"
+        # The packaged config tier dispatches .cpp to clangd — the same
+        # server the pre-config path used; the user tier stays untouched.
+        os.environ["DVIEW_PACKAGED_LANGUAGES_DIR"] = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "config")
+        os.environ.pop("DVIEW_LANGUAGES_DIR", None)
         os.chdir(fixture)
         os.execv(DVIEW, ["dview"])
         os._exit(127)
