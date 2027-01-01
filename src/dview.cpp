@@ -2382,7 +2382,8 @@ void paint_pane_chrome(term::Terminal &terminal,
 
 void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
                      review_set &set) {
-  // The menu bar: File > Quit, Review > navigation (n/p), Help > About.
+  // The menu bar: File > Quit, Review > navigation, Help > usage &
+  // keys + About.
   wm.add_menu("File", {{"Quit application (ctrl-q)",
                         [&io] { io.exit(EXIT_SUCCESS); }}});
   wm.add_menu(
@@ -2393,7 +2394,43 @@ void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
        {"Find (ctrl-f)", [&wm, &set] { open_find_field(wm, set); }},
        {"Go to line (ctrl-g)",
         [&wm, &set] { open_goto_line_field(wm, set); }}});
-  wm.add_menu("Help", {{"About", [&wm] {
+  // Help > Usage & keys — the help function (2027-01-01): one dialog
+  // carrying the workflow and every built-in binding. The lines mirror
+  // the binding tables above; when the per-user binding file lands, this
+  // text must be GENERATED from the loaded bindings instead — a hand-kept
+  // copy drifts the moment keys become redefinable. Public text: no
+  // internals, no names — what a user needs to start reviewing.
+  wm.add_menu("Help", {{"Usage & keys", [&wm] {
+                          wm.open_dialog(wm::Dialog{
+                              "Usage & keys",
+                              {"dview reviews change sets — one commit, or the",
+                               "pending changes of a working tree. READ-ONLY:",
+                               "reviewed files are never modified.",
+                               "",
+                               "The left pane stacks the COMMIT list over the",
+                               "FILE list (HEAD's ancestry, plus a \"worktree\"",
+                               "entry when the tree has changes). The main pane",
+                               "shows the selected file's diff — removed on red,",
+                               "added on green; the bar at its right edge maps",
+                               "every change of the file.",
+                               "",
+                               "Keys — normal mode:",
+                               "  n / p            next / previous change block",
+                               "  ctrl-f           find; ctrl-n / ctrl-p repeat",
+                               "  ctrl-g           go to a line number",
+                               "  TAB / shift-TAB  cycle the windows",
+                               "  ctrl-q           quit",
+                               "",
+                               "Find bar: RETURN or ctrl-n forwards, ctrl-p back-",
+                               "wards; TAB completes from the text; ESC cancels.",
+                               "",
+                               "Mouse: clicks select; title-bar buttons minimize,",
+                               "maximize, close. Colors come from language servers",
+                               "— an unconfigured language renders plain.",
+                               std::vector<wm::dialog_push_button>{
+                                   {"Ok", '\0', nullptr}}}});
+                        }},
+                       {"About", [&wm] {
                           wm.open_dialog(wm::Dialog{
                               "About",
                               {"dview 0.1", "the review application",
