@@ -111,6 +111,51 @@ def make_clean_fixture():
     return d
 
 
+def make_quote_fixture():
+    """A repo whose PATHS carry single quotes (self-review 2027-01-01,
+    finding 2): a committed b'q.txt and a dirty c'q2.txt. The naive sh
+    quoting broke on both — the shell saw an unterminated string, git
+    never ran, and the review set came back silently empty."""
+    d = tempfile.mkdtemp(prefix="dview_quotes_")
+
+    def git(*args):
+        subprocess.run(["git", "-C", d] + list(args), check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    with open(os.path.join(d, "b'q.txt"), "w") as f:
+        f.write("quote content one\n")
+    git("add", ".")
+    git("commit", "-qm", "add the quoted file")
+    with open(os.path.join(d, "c'q2.txt"), "w") as f:
+        f.write("second quoted file\n")
+    git("add", ".")
+    return d
+
+
+def make_quoted_repo_path_fixture():
+    """The repository PATH itself carries a single quote — run_git's
+    -C argument rides the same quoting as every file argument."""
+    base = tempfile.mkdtemp(prefix="dview_quoted_repo_")
+    d = os.path.join(base, "re'po")
+    os.mkdir(d)
+
+    def git(*args):
+        subprocess.run(["git", "-C", d] + list(args), check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    with open(os.path.join(d, "f.txt"), "w") as f:
+        f.write("quoted repo path content\n")
+    git("add", ".")
+    git("commit", "-qm", "base in a quoted repo path")
+    return d
+
+
 class Runner:
     """One dview run under a PTY with the find_verify harness shape."""
 
@@ -252,6 +297,34 @@ def main():
     check(run2.has("alpha six WORKTREE"),
           "startup selects HEAD — the committed content is in its diff")
     check(run2.quit(), "the clean-repo run exited cleanly")
+
+    # ---- Quoted paths (self-review finding 2). ------------------------
+    # A file whose name carries a single quote: the naive sh quoting
+    # broke the git call and the review set came back empty. Both the
+    # worktree target (dirty c'q2.txt) and the commit target (b'q.txt)
+    # must list AND review their quoted file.
+    quoted = make_quote_fixture()
+    run3 = Runner(quoted)
+    run3.drain(2.5)
+    check(run3.has("c'q2.txt"),
+          "the worktree target lists the quoted c'q2.txt")
+    check(run3.click_list_row("c'q2.txt"),
+          "the quoted file's row clicks (it is a real selection)")
+    check(run3.has("second quoted file"),
+          "the quoted file reviews — its content shows")
+    check(run3.quit(), "the quoted-paths run exited cleanly")
+
+    # The repository PATH itself carrying a quote: run_git's -C argument
+    # rides the same quoting as every file argument.
+    quoted_repo = make_quoted_repo_path_fixture()
+    run4 = Runner(quoted_repo)
+    run4.drain(2.5)
+    check(run4.has("f.txt"),
+          "a quoted REPO path still resolves — f.txt lists")
+    check(run4.click_list_row("f.txt"), "the quoted-repo file clicks")
+    check(run4.has("quoted repo path content"),
+          "the quoted-repo file reviews — its content shows")
+    check(run4.quit(), "the quoted-repo-path run exited cleanly")
 
     print()
     if failures:

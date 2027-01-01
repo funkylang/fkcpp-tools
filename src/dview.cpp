@@ -597,15 +597,35 @@ namespace {
 // Definitions — after their use in main, per the house layout.
 // ---------------------------------------------------------------------------
 
+// Wrap one argument for POSIX sh: single quotes around the whole, each
+// embedded quote replaced by the close-escape-reopen triple ('\'' ). The
+// naive '<arg>' quoting this replaces broke on any path containing a
+// single quote — the shell saw an unterminated string, git never ran, and
+// the review set came back silently empty (self-review 2027-01-01).
+std::string quote_sh_argument(const std::string &argument) {
+  std::string quoted = "'";
+  for (const char character : argument) {
+    if (character == '\'') {
+      quoted += "'\\''";
+    } else {
+      quoted += character;
+    }
+  }
+  quoted += "'";
+  return quoted;
+}
+
 std::string run_git(const std::string &repository,
                     const std::vector<std::string> &arguments) {
   // Build the command line: git -C <repo> <args...>. Popen is not in the
   // standard library; fork+exec with pipes is the portable shape. For v1
   // we shell out through /bin/sh (the tool is local-only, no untrusted
   // input) — a real process-spawn layer arrives when fkcpp's io grows it.
-  std::string command = "git -C '" + repository + "'";
+  // Every argument rides quote_sh_argument: repository paths and file
+  // paths alike carry shell metacharacters in real repositories.
+  std::string command = "git -C " + quote_sh_argument(repository);
   for (const std::string &argument : arguments) {
-    command += " '" + argument + "'";
+    command += " " + quote_sh_argument(argument);
   }
   command += " 2>/dev/null";
 
@@ -620,7 +640,14 @@ std::string run_git(const std::string &repository,
   }
   int exit_status = pclose(pipe);
   if (exit_status != 0) {
-    throw std::runtime_error("git command failed");
+    // The failure names its command: stderr stays suppressed (popen gives
+    // one stream and corrupting parsed output with diagnostics is worse
+    // than silence), but the log line must say WHAT ran and failed.
+    std::string failed = "git command failed: git -C " + repository;
+    for (const std::string &argument : arguments) {
+      failed += " " + argument;
+    }
+    throw std::runtime_error(failed);
   }
   return output;
 }
@@ -778,12 +805,17 @@ void load_worktree_files(review_set &set) {
                 run_git(set.repo_path, {"show", "HEAD:" + file.path});
             file.before_lines = split_into_lines(before);
             file.lines = {};  // no after content
-          } else if (file.is_added) {
-            // Added: read from the working tree.
+          } else if (index_x == 'A' || index_y == 'A') {
+            // Added — STAGED (index A) or untracked (??): the file has NO
+            // HEAD version, so there is no before side; the working tree
+            // holds the whole content. (The pre-fix shape tested only ??
+            // and fell through to the modified branch's `show HEAD:<path>`,
+            // which fails for a staged add — the file then loaded empty.)
             const std::string loaded =
                 posix::load_file(set.repo_path + "/" + file.path);
             file.lines = split_into_lines(loaded);
             file.before_lines = {};  // empty = added
+            file.is_added = true;
           } else {
             // Modified: before from HEAD, after from the working tree.
             const std::string before =
