@@ -44,6 +44,17 @@ namespace {
 // colour sets (no scheme adaptation), and so do we.
 constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
 
+// Tab expansion for displayed content (settled 2027-01-01, after Michael's
+// Makefile report): a TAB character must never reach the wire — the cell
+// model is ONE code point per ONE column, and a raw tab byte makes the
+// TERMINAL expand it to its next stop while fkcpp's diff model counts one
+// column, so every later frame's clears land at shifted columns and stale
+// characters survive ("stray characters"). Tabs are therefore expanded to
+// spaces at load time (the single content choke point: split_into_lines),
+// relative to the line's own start — the editor model. Stop 8 is the
+// terminal-universal default, so indentation looks as it always did.
+constexpr int DISPLAY_TAB_STOP = 8;
+
 // The change-overview bar (tkdiff-style): a thin strip at the right edge
 // of the main pane where changed regions show as coloured blocks — one
 // block per change location across the WHOLE file, so density and position
@@ -1131,7 +1142,24 @@ std::vector<std::string> split_into_lines(const std::string &text) {
     if (!line.empty() && line.back() == '\r') {
       line.pop_back();
     }
-    lines.push_back(line);
+    // Tabs become spaces at DISPLAY_TAB_STOP — a control character on the
+    // wire would desynchronize the emitter's one-cell-one-column model
+    // (see the constant). The column counter tracks the EXPANDED line,
+    // which is what every consumer (diff walk, draw, find, tokens) sees.
+    std::string expanded;
+    expanded.reserve(line.size());
+    int column = 0;
+    for (const char ch : line) {
+      if (ch == '\t') {
+        const int padding = DISPLAY_TAB_STOP - (column % DISPLAY_TAB_STOP);
+        expanded.append(static_cast<std::size_t>(padding), ' ');
+        column += padding;
+      } else {
+        expanded.push_back(ch);
+        ++column;
+      }
+    }
+    lines.push_back(expanded);
     if (line_feed == std::string::npos) {
       break;
     }
