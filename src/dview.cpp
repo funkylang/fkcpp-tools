@@ -113,40 +113,6 @@ struct semantic_color_theme {
   uint32_t function = 0x008080;  // teal
 };
 
-// App-side lexical highlighting: keywords BOLD, comments ITALIC (settled
-// 2026-12-26 — Michael: "use bold and italics ... keywords are not
-// highlighted"). WHY an app-side pass at all: clangd's semantic tokens
-// carry no keyword or standalone-comment tokens (verified against its
-// legend AND a live token dump of a file containing `int`, `for`, `if`,
-// `return` and a `//` comment — none emitted), so the server channel
-// cannot colour them; a small lexical scan is the minimum necessary.
-// The pass is lexical only (word lists + comment openers) — no syntax
-// trees, honouring the no-parsing rule. LSP tokens WIN what they cover:
-// a lexical span overlapping any semantic token is suppressed at draw.
-struct lexical_span {
-  int start;        // 0-based column in the line
-  int length;       // characters
-  bool is_comment;  // false = keyword
-};
-
-// Keyword lists per language (v1: C++ and Python — the family's working
-// languages; markdown/html get no lexical pass). Plain sorted-free
-// vectors; matching is word-boundary exact.
-const std::vector<std::string> &lexical_keywords(const std::string &language);
-
-// Scan ONE file line for keyword/comment spans, carrying the block-comment
-// state across lines (/* ... */ in C++). `in_block_comment` is updated in
-// place; spans come back in column order. Removed ('-') display rows are
-// never scanned (before-content stays plain — the red tint carries it).
-void scan_lexical_line(const std::string &language, const std::string &line,
-                       bool &in_block_comment,
-                       std::vector<lexical_span> &spans_out);
-
-// True when [start, start+length) overlaps any semantic token of `token_line`.
-bool lexical_overlaps_token(const lsp::SemanticToken *tokens,
-                            std::size_t token_count, int token_line, int start,
-                            int length);
-
 // Diff line colors: removed lines get a red background, added/changed
 // lines green. Pale tints for the light scheme (black text stays readable),
 // muted darks for dark/blue (light text stays readable) — the WM scheme
@@ -326,18 +292,12 @@ struct review_set {
   wm::Window *goto_bar_window = nullptr;  // WM observation, may be nulled
   std::unique_ptr<lsp::Client>
       lsp_client;  // LSP client for semantic tokens
-  // Both caches key by (target selector, path) — the same lesson as the
-  // view memory and walk state: the same path under different commits is
-  // different CONTENT, and a bare-path key would paint the first
-  // commit's semantic colours / lexical spans over another commit's
-  // lines (self-review 2027-01-01).
+  // The semantic-token cache keys by (target selector, path) — the same
+  // lesson as the view memory and walk state: the same path under
+  // different commits is different CONTENT, and a bare-path key would
+  // paint the first commit's colours over another commit's lines
+  // (self-review 2027-01-01).
   std::map<session_state_key, std::vector<lsp::SemanticToken>> token_cache;
-  // App-side lexical spans per file line (keywords/comments) — computed
-  // once per file in a single ordered scan (block-comment state carries),
-  // cached like the token cache. Indexed by 0-based FILE line; display
-  // rows map through after_number ('+'/' ' rows only).
-  std::map<session_state_key,
-           std::vector<std::vector<lexical_span>>> lexical_cache;
   // The n/p walk state: the display row of the last change block jumped
   // to, per (target selector, file path) — the same path under different
   // commits is different content, so a bare path would cross wires. View-
@@ -474,8 +434,8 @@ void draw_string_list_rows(wm::Window &list_window,
 
 // Draw the selected file's diff into the main window's canvas — the
 // interleaved display rows at their content rows: context plain, removed
-// on red, added/changed on green; gutter numbers, LSP semantic tokens and
-// lexical accents ride along. Called on selection change and load.
+// on red, added/changed on green; gutter numbers and LSP semantic tokens
+// ride along. Called on selection change and load.
 void draw_main_content_into_canvas(wm::WindowManager &wm,
                                    review_set &set);
 
@@ -1120,144 +1080,6 @@ std::vector<std::string> split_into_lines(const std::string &text) {
   return lines;
 }
 
-const std::vector<std::string> &lexical_keywords(const std::string &language) {
-  // v1 lists: C++ core keywords and Python keywords — the family's working
-  // languages. Everything else gets NO lexical pass (an empty list means
-  // the scan is a no-op): markdown/html wait for their own treatment or
-  // LSP coverage rather than a guessed list.
-  static const std::vector<std::string> CPP_KEYWORDS = {
-      "alignas",       "alignof",     "and",
-      "and_eq",        "asm",         "auto",
-      "bitand",        "bitor",       "bool",
-      "break",         "case",        "catch",
-      "char",          "char8_t",     "char16_t",
-      "char32_t",      "class",       "compl",
-      "concept",       "const",       "consteval",
-      "constexpr",     "constinit",   "const_cast",
-      "continue",      "co_await",    "co_return",
-      "co_yield",      "decltype",    "default",
-      "delete",        "do",          "double",
-      "dynamic_cast",  "else",        "enum",
-      "explicit",      "export",      "extern",
-      "false",         "float",       "for",
-      "friend",        "goto",        "if",
-      "inline",        "int",         "long",
-      "mutable",       "namespace",   "new",
-      "noexcept",      "not",         "not_eq",
-      "nullptr",       "operator",    "or",
-      "or_eq",         "private",     "protected",
-      "public",        "register",    "reinterpret_cast",
-      "requires",      "return",      "short",
-      "signed",        "sizeof",      "static",
-      "static_assert", "static_cast", "struct",
-      "switch",        "template",    "this",
-      "throw",         "true",        "try",
-      "typedef",       "typeid",      "typename",
-      "union",         "unsigned",    "using",
-      "virtual",       "void",        "volatile",
-      "wchar_t",       "while",       "xor",
-      "xor_eq",
-  };
-  static const std::vector<std::string> PYTHON_KEYWORDS = {
-      "False",  "None",   "True",    "and",      "as",       "assert", "async",
-      "await",  "break",  "class",   "continue", "def",      "del",    "elif",
-      "else",   "except", "finally", "for",      "from",     "global", "if",
-      "import", "in",     "is",      "lambda",   "nonlocal", "not",    "or",
-      "pass",   "raise",  "return",  "try",      "while",    "with",   "yield",
-  };
-  if (language == "cpp" || language == "c") {
-    return CPP_KEYWORDS;
-  }
-  if (language == "python") {
-    return PYTHON_KEYWORDS;
-  }
-  static const std::vector<std::string> EMPTY;
-  return EMPTY;
-}
-
-void scan_lexical_line(const std::string &language, const std::string &line,
-                       bool &in_block_comment,
-                       std::vector<lexical_span> &spans_out) {
-  // Known v1 limitation: string-literal contents are scanned like code,
-  // so a keyword WORD inside a string literal gets styled. A real lexer
-  // would track strings — that is parsing territory, deliberately not
-  // crossed for a v1 accent pass.
-  const bool cpp_comments = (language == "cpp" || language == "c");
-  const bool hash_comments = (language == "python");
-  if (!cpp_comments && !hash_comments) {
-    return;  // no lexical treatment for this language yet
-  }
-  const std::vector<std::string> &keywords = lexical_keywords(language);
-
-  std::size_t i = 0;
-  while (i < line.size()) {
-    if (in_block_comment) {
-      const std::size_t end = line.find("*/", i);
-      if (end == std::string::npos) {
-        // The whole remainder is comment; state carries to the next line.
-        spans_out.push_back(lexical_span{
-            static_cast<int>(i), static_cast<int>(line.size() - i), true});
-        return;
-      }
-      spans_out.push_back(lexical_span{static_cast<int>(i),
-                                       static_cast<int>(end + 2 - i), true});
-      in_block_comment = false;
-      i = end + 2;
-      continue;
-    }
-    if (cpp_comments && line.compare(i, 2, "//") == 0) {
-      spans_out.push_back(lexical_span{
-          static_cast<int>(i), static_cast<int>(line.size() - i), true});
-      return;  // the rest of the line is comment
-    }
-    if (cpp_comments && line.compare(i, 2, "/*") == 0) {
-      in_block_comment = true;
-      continue;  // the block branch picks up from here
-    }
-    if (hash_comments && line[i] == '#') {
-      spans_out.push_back(lexical_span{
-          static_cast<int>(i), static_cast<int>(line.size() - i), true});
-      return;
-    }
-    if (std::isalpha(static_cast<unsigned char>(line[i])) || line[i] == '_') {
-      std::size_t j = i;
-      while (j < line.size() &&
-             (std::isalnum(static_cast<unsigned char>(line[j])) ||
-              line[j] == '_')) {
-        ++j;
-      }
-      const std::string word = line.substr(i, j - i);
-      for (const std::string &keyword : keywords) {
-        if (word == keyword) {
-          spans_out.push_back(lexical_span{static_cast<int>(i),
-                                           static_cast<int>(j - i), false});
-          break;
-        }
-      }
-      i = j;  // word-boundary: no keyword can start inside an identifier
-      continue;
-    }
-    ++i;
-  }
-}
-
-bool lexical_overlaps_token(const lsp::SemanticToken *tokens,
-                            std::size_t token_count, int token_line, int start,
-                            int length) {
-  for (std::size_t t = 0; t < token_count; ++t) {
-    const lsp::SemanticToken &token = tokens[t];
-    if (token.line != token_line) {
-      continue;
-    }
-    // Half-open interval overlap test.
-    if (start < token.start_char + token.length &&
-        token.start_char < start + length) {
-      return true;
-    }
-  }
-  return false;
-}
-
 void bring_up_terminal(io::IoObject &io,
                        term::Terminal &terminal) {
   // Mouse reporting on CLICKS before initialize (TEDI parity): the title-
@@ -1494,7 +1316,7 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   // and NO per-pass paint: drawing happens on selection / load change
   // only. Context lines plain, removed on red, added/changed on green
   // (the interleaved display rows); tints adapt to the scheme; LSP
-  // semantic tokens and lexical accents ride as foreground colours.
+  // semantic tokens ride as foreground colours.
   if (set.files.empty() || set.list_window == nullptr) {
     return;  // no selection or no list window — the canvas stays empty
   }
@@ -1558,25 +1380,6 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
     }
   }
   tokens_ptr = &cache_it->second;
-
-  // App-side lexical spans for this file (keywords/comments) — computed
-  // once per file in a single ordered scan so block-comment state carries
-  // from line one regardless of where the view starts. The scan is a
-  // no-op for languages without a lexical pass. Keyed by target like the
-  // token cache.
-  auto lex_it = set.lexical_cache.find(token_key);
-  if (lex_it == set.lexical_cache.end()) {
-    const std::string lexical_language = lsp::detect_language(file.path);
-    std::vector<std::vector<lexical_span>> per_line;
-    bool in_block_comment = false;
-    for (const std::string &line : file.lines) {
-      std::vector<lexical_span> spans;
-      scan_lexical_line(lexical_language, line, in_block_comment, spans);
-      per_line.push_back(std::move(spans));
-    }
-    lex_it = set.lexical_cache.emplace(token_key, std::move(per_line)).first;
-  }
-  const std::vector<std::vector<lexical_span>> *lexical_ptr = &lex_it->second;
 
   const semantic_color_theme theme;
   const diff_colors colors = diff_colors_for(scheme);
@@ -1705,41 +1508,6 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
           gutter + static_cast<int>(pos), display_row,
           row.text.substr(pos, static_cast<std::size_t>(segment)));
       pos += static_cast<std::size_t>(segment);
-    }
-
-    // Lexical accents on top: keywords BOLD, comments ITALIC — only where
-    // no LSP token covers the span (the server wins what it tokenises),
-    // and only for after-side rows ('-' shows removed content, left plain
-    // — the red tint carries it). Attributes reset per span; the row-end
-    // reset below makes the final state uniform.
-    if (row.kind != '-' && row.after_number > 0 && lexical_ptr != nullptr) {
-      const int file_line = row.after_number - 1;
-      if (file_line >= 0 &&
-          static_cast<std::size_t>(file_line) < lexical_ptr->size()) {
-        for (const lexical_span &span :
-             (*lexical_ptr)[static_cast<std::size_t>(file_line)]) {
-          if (lexical_overlaps_token(tokens_ptr->data(), tokens_ptr->size(),
-                                     file_line, span.start, span.length)) {
-            continue;  // an LSP token covers it — the server wins
-          }
-          if (span.start >= static_cast<int>(row.text.size())) {
-            continue;  // entirely past the line's end
-          }
-          const int length = std::min(
-              span.length, static_cast<int>(row.text.size()) - span.start);
-          main_window->canvas.set_fg_color(span.is_comment ? theme.comment
-                                                           : theme.keyword);
-          main_window->canvas.set_text_attributes(
-              span.is_comment ? term::text_attribute::ITALIC
-                              : term::text_attribute::BOLD);
-          main_window->canvas.draw_text(
-              gutter + span.start, display_row,
-              row.text.substr(static_cast<std::size_t>(span.start),
-                              static_cast<std::size_t>(length)));
-          main_window->canvas.clear_text_attributes();
-          main_window->canvas.set_fg_color(scheme.text_colour);
-        }
-      }
     }
 
     // Reset colours after the row.

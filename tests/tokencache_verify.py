@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Per-target highlight-cache verification (self-review 2027-01-01).
+"""Per-target semantic-token-cache verification (self-review 2027-01-01).
 
-The lexical-span and semantic-token caches key by (target selector,
-path): the same file under two commits is two different contents, and a
-bare-path key paints the FIRST commit's spans over the second's lines.
+The token cache keys by (target selector, path): the same file under two
+commits is two different contents, and a bare-path key paints the FIRST
+commit's tokens over the second's lines.
 
-Fixture: HEAD~1 carries `// one` inside the function; HEAD moves the
-comment outside (`// trailing comment line`) and renames the function.
-Startup selects HEAD (clean tree); SHIFT-TAB + DOWN steps to HEAD~1.
-The italic runs must follow each target's OWN content — under bare-path
-keys the second view reuses the first's spans and shows none (the span
-lines no longer match) or the wrong ones.
+Fixture: HEAD~1 has `int alpha_one` on line 1. HEAD prepends a comment
+line (shifting everything down one) AND renames the function to
+`beta_two`. clangd paints the function-definition name with its
+`function` token (verified empirically: teal 0x008080; keywords and
+comments get no tokens from clangd). Startup selects HEAD (clean tree):
+`beta_two` must be teal on line 2. SHIFT-TAB + DOWN steps to HEAD~1:
+`alpha_one` must be teal on line 1 — under bare-path keys the parent view
+reuses HEAD's cache, whose token sits at line 2 col 4, landing the teal
+on the parent's `return` line instead and leaving `alpha_one` plain.
 
-Run from tests/ (imports lex_verify's attribute-tracking emulator).
-"""
+Run from tests/ (imports bar_verify's color-tracking emulator).
+Optional DVIEW_BIN env var overrides the binary path."""
 import fcntl
 import os
 import pty
@@ -24,14 +27,19 @@ import tempfile
 import termios
 import time
 
-from lex_verify import AttrScreen
+from bar_verify import COLS, ROWS, ColorScreen
 
-ROWS, COLS = 30, 100
-DVIEW = "/home/euclid/workspace/fkcpp-tools/repo/bin/dview"
+DVIEW = os.environ.get(
+    "DVIEW_BIN",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin",
+                 "dview"))
+
+FUNCTION_TEAL = (0, 128, 128)  # theme.function — clangd's function token
 
 
 def make_fixture():
-    """A repo with two commits touching f.cpp's comment placement."""
+    """HEAD~1: alpha_one on line 1. HEAD: a prepended comment line plus a
+    rename to beta_two — the token LINE SHIFTS between the targets."""
     d = tempfile.mkdtemp(prefix="dview_tokencache_")
 
     def git(*args):
@@ -43,18 +51,35 @@ def make_fixture():
     git("config", "user.name", "t")
     with open(os.path.join(d, "f.cpp"), "w") as f:
         f.write("int alpha_one(void) {\n"
-                "    return 1;  // one\n"
+                "    return 1;\n"
                 "}\n")
     git("add", ".")
     git("commit", "-qm", "add f.cpp")
     with open(os.path.join(d, "f.cpp"), "w") as f:
-        f.write("int alpha_two(void) {\n"
+        f.write("// leading comment line\n"
+                "int beta_two(void) {\n"
                 "    return 2;\n"
-                "}\n"
-                "// trailing comment line\n")
+                "}\n")
     git("add", ".")
-    git("commit", "-qm", "rename + comment")
+    git("commit", "-qm", "prepend comment + rename")
     return d
+
+
+def teal_row_text(screen, needle):
+    """The text of the row where `needle` appears in function-teal fg.
+
+    Content rows start at screen row 2 (row 0 = menu bar, row 1 = window
+    title bars); the first display row can therefore sit at row 2."""
+    for r in range(2, ROWS):
+        line = "".join(screen.char[r])
+        if needle not in line:
+            continue
+        # Is the needle's cell range teal?
+        start = line.index(needle)
+        span = screen.fg[r][start:start + len(needle)]
+        if any(fg == FUNCTION_TEAL for fg in span):
+            return r, line.strip()
+    return None, None
 
 
 def main():
@@ -70,7 +95,13 @@ def main():
     fcntl.ioctl(master, termios.TIOCSWINSZ,
                 struct.pack("HHHH", ROWS, COLS, 0, 0))
 
-    screen = AttrScreen()
+    screen = ColorScreen()
+    failures = []
+
+    def check(condition, label):
+        print(("ok   " if condition else "FAIL ") + label)
+        if not condition:
+            failures.append(label)
 
     def drain(seconds):
         deadline = time.time() + seconds
@@ -85,33 +116,32 @@ def main():
                     return
                 screen.feed(data)
 
-    def italics():
-        return [(row, text.strip()) for row, text in screen.runs(3, ROWS, 2)]
-
-    failures = []
-
-    def check(condition, label):
-        print(("ok   " if condition else "FAIL ") + label)
-        if not condition:
-            failures.append(label)
-
-    drain(2.5)  # startup: HEAD selected (clean tree)
-    head_italics = italics()
-    check(any("trailing comment" in text for _, text in head_italics),
-          "HEAD's own comment carries the italic accent")
+    drain(3.0)  # startup: HEAD selected (clean tree)
+    row, text = teal_row_text(screen, "beta_two")
+    check(row is not None,
+          "HEAD's own function name carries clangd's function token")
+    if row is not None:
+        gutter_number = "".join(screen.char[row][26:28]).strip()
+        check(gutter_number == "2",
+              f"the teal lands on the line the gutter numbers 2 "
+              f"(found number {gutter_number!r})")
 
     # Step to HEAD~1: SHIFT-TAB focuses the commit window, DOWN loads
     # the parent target.
     os.write(master, b"\x1b[Z")
     drain(0.4)
     os.write(master, b"\x1b[B")
-    drain(1.5)
-    parent_italics = italics()
-    check(any("// one" in text for _, text in parent_italics),
-          "the parent target shows ITS OWN comment italic — the cache "
-          "key carries the target, not the bare path")
-    check(not any("trailing comment" in text for _, text in parent_italics),
-          "HEAD's comment span does NOT leak into the parent's view")
+    drain(2.0)
+    row, text = teal_row_text(screen, "alpha_one")
+    check(row is not None,
+          "the parent target shows ITS OWN function name in teal — the "
+          "cache key carries the target, not the bare path")
+    if row is not None:
+        gutter_number = "".join(screen.char[row][26:28]).strip()
+        check(gutter_number == "1",
+              f"the parent's teal lands on gutter line 1, NOT one line "
+              f"off (found {gutter_number!r}) — HEAD's cached token line "
+              f"does not leak into the parent's view")
 
     os.write(master, b"\x11")
     time.sleep(0.4)
@@ -125,7 +155,8 @@ def main():
     if failures:
         print(f"{len(failures)} check(s) FAILED")
         raise SystemExit(1)
-    print("VERDICT: PASS — the highlight caches follow the selected target")
+    print("VERDICT: PASS — the semantic-token cache follows the selected "
+          "target")
 
 
 if __name__ == "__main__":

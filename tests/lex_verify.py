@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
-"""Raw-wire verification of dview's lexical accents (bold keywords,
-italic comments). Tracks per-cell text attributes through a minimal VT
-emulator and asserts that content-area cells carry BOLD on keyword runs
-and ITALIC on comment runs."""
+"""Negative pin: dview carries NO app-side lexical highlighting.
+
+The lexical pass (bold keywords / italic comments) was removed — dview's
+only highlight source is the language server's semantic tokens, which
+carry foreground colours and no text attributes. This probe asserts the
+absence: zero BOLD runs and zero ITALIC runs in the content area, while
+the file's own text still renders (so the pin cannot pass vacuously on a
+blank screen).
+
+Run from tests/. Optional DVIEW_BIN env var overrides the binary path
+(used for mutation-verification against a pre-removal build)."""
 import fcntl
 import os
 import pty
 import select
 import struct
-import sys
+import subprocess
+import tempfile
 import termios
 import time
 
+# AttrScreen below is also imported by tokencache_verify — keep it.
+
 ROWS, COLS = 30, 100
+DVIEW = os.environ.get(
+    "DVIEW_BIN",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin",
+                 "dview"))
 
 
 class AttrScreen:
@@ -140,15 +154,43 @@ class AttrScreen:
         return out
 
 
+def make_fixture():
+    """A repo whose single commit carries keywords and a comment."""
+    d = tempfile.mkdtemp(prefix="dview_lex_")
+
+    def git(*args):
+        subprocess.run(["git", "-C", d] + list(args), check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    with open(os.path.join(d, "f.cpp"), "w") as f:
+        f.write("int main(void) {\n"
+                "    for (int i = 0; i < 3; ++i) {\n"
+                "        if (i == 1) {\n"
+                "            return i;  // the marker comment\n"
+                "        }\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n")
+    git("add", ".")
+    git("commit", "-qm", "add f.cpp")
+    return d
+
+
 def main():
+    fixture = make_fixture()
     pid, master = pty.fork()
     if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+        fcntl.ioctl(0, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", ROWS, COLS, 0, 0))
         os.environ["TERM"] = "xterm-256color"
-        os.chdir("/tmp/test_highlight")
-        os.execv("/home/euclid/workspace/fkcpp-tools/repo/bin/dview", ["dview"])
+        os.chdir(fixture)
+        os.execv(DVIEW, ["dview"])
         os._exit(127)
-    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    fcntl.ioctl(master, termios.TIOCSWINSZ,
+                struct.pack("HHHH", ROWS, COLS, 0, 0))
 
     screen = AttrScreen()
     deadline = time.time() + 3.0
@@ -162,6 +204,30 @@ def main():
                 screen.feed(data)
             except OSError:
                 break
+
+    failures = []
+
+    def check(condition, label):
+        print(("ok   " if condition else "FAIL ") + label)
+        if not condition:
+            failures.append(label)
+
+    # Sanity: the file's text rendered at all (no vacuous blank screen).
+    content_text = "".join(
+        ch for row in range(3, ROWS) for ch in screen.char[row])
+    check("return" in content_text,
+          "the reviewed file's text renders (pin is not vacuous)")
+
+    bold_runs = screen.runs(3, ROWS, 1)
+    italic_runs = screen.runs(3, ROWS, 2)
+    for r, t in bold_runs[:6]:
+        print(f"  unexpected BOLD row {r}: {t!r}")
+    for r, t in italic_runs[:6]:
+        print(f"  unexpected ITALIC row {r}: {t!r}")
+    check(not bold_runs, "no BOLD runs in the content area (keywords plain)")
+    check(not italic_runs,
+          "no ITALIC runs in the content area (comments plain)")
+
     os.write(master, b"\x11")
     time.sleep(0.4)
     try:
@@ -170,29 +236,14 @@ def main():
     except OSError:
         pass
 
-    # Content area starts below the menu + title rows.
-    bold_runs = screen.runs(3, ROWS, 1)
-    italic_runs = screen.runs(3, ROWS, 2)
-    print("BOLD runs in content area:")
-    for r, t in bold_runs[:12]:
-        print(f"  row {r}: {t!r}")
-    print("ITALIC runs in content area:")
-    for r, t in italic_runs[:12]:
-        print(f"  row {r}: {t!r}")
-
-    keywords = {"int", "for", "if", "return", "std"}
-    bold_text = [t.strip() for _, t in bold_runs]
-    kw_found = any(any(kw in t for kw in keywords) for t in bold_text)
-    comment_found = any("//" in t or "modified" in t.lower() for _, t in italic_runs)
-
-    ok = kw_found and comment_found
-    print("VERDICT:", "PASS — keywords bold, comments italic" if ok else "FAIL")
-    if not kw_found:
-        print("  no keyword found in bold runs")
-    if not comment_found:
-        print("  no comment found in italic runs")
-    return 0 if ok else 1
+    print()
+    if failures:
+        print(f"{len(failures)} check(s) FAILED")
+        return 1
+    print("VERDICT: PASS — no app-side lexical accents; the server channel "
+          "is the only highlight source")
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
