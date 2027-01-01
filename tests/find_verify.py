@@ -61,14 +61,22 @@ def make_fixture():
     lines[109] = "MARKER_TOKEN at line 110"
     with open(os.path.join(d, "target.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
+    # The second review-set file (the position-memory checks switch to
+    # it and back). "zzz_other.txt" sorts after "target.txt", so the
+    # startup selection — and every existing check — stays untouched.
+    other = [f"other line {i:03d}" for i in range(1, 41)]
+    with open(os.path.join(d, "zzz_other.txt"), "w") as f:
+        f.write("\n".join(other) + "\n")
     git("add", ".")
     git("commit", "-qm", "base")
-    # The pending change -> the review set is this file's diff view.
+    # The pending change -> the review set is these files' diff view.
     with open(os.path.join(d, "target.txt"), "a") as f:
         f.write("int size_state = 0;\n"
                 "size_state_counter += size_state;\n"
                 "// size_state tracks sizes\n"
                 "appended tail line\n")
+    with open(os.path.join(d, "zzz_other.txt"), "a") as f:
+        f.write("modified in the worktree\n")
     return d
 
 
@@ -331,6 +339,41 @@ def main():
     check(color.bg[title][2] == FOCUSED_TINT and
           color.bg[title][30] == UNFOCUSED_TINT,
           "SHIFT-TAB cycles back — the complete circle wraps")
+
+    # 8e. Per-session position memory (Michael, 2027-01-01: "only per
+    #     session"). Scroll the main pane to the end, visit the second
+    #     file (a first visit opens at ITS top), come back — the tail is
+    #     restored. Under the old global-offset behaviour the intermediate
+    #     file's clamp would have lost the position.
+    send(b"\x1b[<0;61;10M")  # focus the main pane (content press)
+    drain(0.2)
+    send(b"\x1b[<0;61;10m")
+    drain(0.3)
+    send(b"\x1b[1;5F")  # CTRL_END — the view goes to the end
+    check(any("appended tail line" in row for row in rows()),
+          "CTRL_END puts the tail in view before the switch")
+
+    def list_row_of(name):
+        for i, row in enumerate(rows()):
+            if name in row[:25]:  # the list pane's columns only
+                return i
+        return -1
+
+    def click_list_row(row_index):
+        send(f"\x1b[<0;10;{row_index + 1}M".encode())
+        drain(0.2)
+        send(f"\x1b[<0;10;{row_index + 1}m".encode())
+        drain(0.5)
+
+    zzz_row = list_row_of("zzz_other.txt")
+    check(zzz_row != -1, "the second file shows in the list pane")
+    click_list_row(zzz_row)
+    check(any("other line 001" in row for row in rows()),
+          "a first visit opens at the file's top, not a leaked offset")
+
+    click_list_row(list_row_of("target.txt"))
+    check(any("appended tail line" in row for row in rows()),
+          "returning to a file restores its remembered position")
 
     # 9. ctrl-q exits clean; the pure-reader rule holds.
     send(KEY_CTRL_Q, wait=1.0)

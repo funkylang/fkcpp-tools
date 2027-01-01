@@ -310,6 +310,15 @@ struct review_set {
   // max scroll (the landed block sits BELOW the view top), so retracing
   // needs memory of where the walk actually is.
   std::map<std::string, int> diff_walk_state;
+  // The per-session view memory (Michael, settled 2027-01-01: "only per
+  // session" — never persisted, the pure-reader rule stands): the
+  // AFTER-file gutter line number each file was last left at, keyed by
+  // path. One review set per run, so the path identifies the content;
+  // when commit switching arrives the key must carry the commit too —
+  // the same path denotes different contents and diffs across commits
+  // (the walk state above migrates with it). A first visit opens at the
+  // top instead of inheriting the previous file's scroll offset.
+  std::map<std::string, int> file_view_memory;
   // Canvas redraw tracking (window-canvas concept Step 2): the canvases
   // are drawn on CONTENT change only; these observe what changed around
   // them. The selection index the main canvas was last drawn for, and the
@@ -407,6 +416,14 @@ void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set);
 // lexical accents ride along. Called on selection change and load.
 void draw_main_content_into_canvas(wm::WindowManager &wm,
                                    review_set &set);
+
+// The per-session view memory at a selection change: remember_file_view_
+// position stores the LEAVING file's place (the gutter's AFTER-file line
+// number at the view top); restore_file_view_position puts the ENTERED
+// file back where it was left — or at the top on a first visit, replacing
+// the scroll offset the previous file would otherwise leak into it.
+void remember_file_view_position(review_set &set);
+void restore_file_view_position(review_set &set);
 
 // The find actions (TEDI's flow without history): open_field creates the
 // one-line bar window and focuses it; close_field destroys it again;
@@ -1456,6 +1473,101 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   paint_find_match_highlight(set);
 }
 
+// The per-session view memory at a selection change (Michael, settled
+// 2027-01-01: "only per session" — nothing is persisted). remember stores
+// the LEAVING file's place as the gutter's AFTER-file line number at the
+// view top: the row there carries it when numbered; a removed row (no
+// number of its own) takes the first numbered row at or below it — the
+// first number the band actually shows. A view top in a tail of removed
+// rows keeps the file's previous memory (no number to store); a deleted
+// file has none to begin with.
+void remember_file_view_position(review_set &set) {
+  if (set.main_window == nullptr || set.drawn_selection_index < 0 ||
+      set.drawn_selection_index >= static_cast<int>(set.files.size())) {
+    return;  // nothing drawn yet / the old observation is gone
+  }
+  const review_file &file =
+      set.files[static_cast<std::size_t>(set.drawn_selection_index)];
+  const std::vector<diff_row> rows =
+      compute_display_rows(file.before_lines, file.lines);
+  if (rows.empty()) {
+    return;
+  }
+  int view_top = set.main_window->first_visible_row - 1;  // 0-based
+  view_top = std::clamp(view_top, 0, static_cast<int>(rows.size()) - 1);
+  for (int i = view_top; i < static_cast<int>(rows.size()); ++i) {
+    const int number = rows[static_cast<std::size_t>(i)].after_number;
+    if (number > 0) {
+      set.file_view_memory[file.path] = number;
+      return;
+    }
+  }
+}
+
+// The ENTERED file's view: its remembered line number lands band-top
+// exactly like a go-to-line request — the same landing floor run_find_
+// command and jump_to_diff use (a match near the file end keeps the
+// viewport full). A number the content no longer carries (a re-read in
+// between) clamps to the nearest numbered row, go-to-line's rule: below
+// the first → the first, above the last → the last. No memory yet: the
+// top — a first visit never inherits the previous file's scroll offset.
+void restore_file_view_position(review_set &set) {
+  if (set.main_window == nullptr || set.list_window == nullptr) {
+    return;
+  }
+  const int selected_index = selected_file_index(*set.list_window);
+  if (selected_index < 0 ||
+      selected_index >= static_cast<int>(set.files.size())) {
+    return;
+  }
+  const review_file &file =
+      set.files[static_cast<std::size_t>(selected_index)];
+  const auto memory_it = set.file_view_memory.find(file.path);
+  if (memory_it == set.file_view_memory.end()) {
+    set.main_window->first_visible_row = 1;  // a first visit opens at the top
+    return;
+  }
+  const std::vector<diff_row> rows =
+      compute_display_rows(file.before_lines, file.lines);
+  if (rows.empty()) {
+    return;  // nothing to land on
+  }
+  int target = -1;
+  int first_numbered = -1;
+  int last_numbered = -1;
+  for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+    const int number = rows[static_cast<std::size_t>(i)].after_number;
+    if (number <= 0) {
+      continue;  // a removed row — no gutter number of its own
+    }
+    if (first_numbered < 0) {
+      first_numbered = i;
+    }
+    last_numbered = i;
+    if (target < 0 && number == memory_it->second) {
+      target = i;
+    }
+  }
+  if (target < 0) {
+    // The remembered number is gone from the content: go-to-line's
+    // clamp — below the first numbered row → the first, above the last →
+    // the last; nothing numbered at all (a deleted file) → the first row.
+    if (first_numbered < 0) {
+      target = 0;
+    } else if (memory_it->second <
+               rows[static_cast<std::size_t>(first_numbered)].after_number) {
+      target = first_numbered;
+    } else {
+      target = last_numbered;
+    }
+  }
+  const int band_rows = set.main_window->viewport_height();
+  const int max_first_row = std::max(
+      1, static_cast<int>(rows.size()) - std::max(1, band_rows) + 1);
+  set.main_window->first_visible_row =
+      std::clamp(target + 1, 1, max_first_row);
+}
+
 // The selected file's display rows — the text the find searches and the
 // main pane shows (context + removed + added, everything visible). Empty
 // when nothing is selected or no window exists yet.
@@ -2136,7 +2248,9 @@ void update_screen(io::IoObject &io, term::Terminal &terminal,
   const int selected_index =
       set.list_window != nullptr ? selected_file_index(*set.list_window) : -1;
   if (selected_index != set.drawn_selection_index) {
+    remember_file_view_position(set);  // the leaving file's place, first
     draw_main_content_into_canvas(wm, set);  // updates drawn_selection_index
+    restore_file_view_position(set);  // the entered file's own place
     draw_file_list_into_canvas(wm, set);     // the highlight moved
   }
   if (set.list_window != nullptr &&
