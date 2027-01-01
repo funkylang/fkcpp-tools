@@ -326,13 +326,18 @@ struct review_set {
   wm::Window *goto_bar_window = nullptr;  // WM observation, may be nulled
   std::unique_ptr<lsp::Client>
       lsp_client;  // LSP client for semantic tokens
-  std::map<std::string, std::vector<lsp::SemanticToken>>
-      token_cache;  // file path -> tokens
+  // Both caches key by (target selector, path) — the same lesson as the
+  // view memory and walk state: the same path under different commits is
+  // different CONTENT, and a bare-path key would paint the first
+  // commit's semantic colours / lexical spans over another commit's
+  // lines (self-review 2027-01-01).
+  std::map<session_state_key, std::vector<lsp::SemanticToken>> token_cache;
   // App-side lexical spans per file line (keywords/comments) — computed
   // once per file in a single ordered scan (block-comment state carries),
   // cached like the token cache. Indexed by 0-based FILE line; display
   // rows map through after_number ('+'/' ' rows only).
-  std::map<std::string, std::vector<std::vector<lexical_span>>> lexical_cache;
+  std::map<session_state_key,
+           std::vector<std::vector<lexical_span>>> lexical_cache;
   // The n/p walk state: the display row of the last change block jumped
   // to, per (target selector, file path) — the same path under different
   // commits is different content, so a bare path would cross wires. View-
@@ -1483,9 +1488,12 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   const std::vector<diff_row> rows =
       compute_display_rows(file.before_lines, file.lines);
 
-  // Request semantic tokens for this file if not cached.
+  // Request semantic tokens for this file if not cached. The cache key
+  // carries the selected target: the same path under another commit is
+  // different content (self-review 2027-01-01).
   std::vector<lsp::SemanticToken> *tokens_ptr = nullptr;
-  auto cache_it = set.token_cache.find(file.path);
+  const session_state_key token_key = state_key_for(set, file.path);
+  auto cache_it = set.token_cache.find(token_key);
   if (cache_it == set.token_cache.end()) {
     // Not cached — request from LSP.
     if (!set.lsp_client) {
@@ -1500,12 +1508,12 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
     try {
       std::vector<lsp::SemanticToken> tokens =
           set.lsp_client->request_semantic_tokens(language, full_path, content);
-      cache_it = set.token_cache.emplace(file.path, std::move(tokens)).first;
+      cache_it = set.token_cache.emplace(token_key, std::move(tokens)).first;
     } catch (const std::exception &) {
       // LSP failed — cache empty tokens, continue without highlighting.
       cache_it =
           set.token_cache
-              .emplace(file.path, std::vector<lsp::SemanticToken>{})
+              .emplace(token_key, std::vector<lsp::SemanticToken>{})
               .first;
     }
   }
@@ -1514,8 +1522,9 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
   // App-side lexical spans for this file (keywords/comments) — computed
   // once per file in a single ordered scan so block-comment state carries
   // from line one regardless of where the view starts. The scan is a
-  // no-op for languages without a lexical pass.
-  auto lex_it = set.lexical_cache.find(file.path);
+  // no-op for languages without a lexical pass. Keyed by target like the
+  // token cache.
+  auto lex_it = set.lexical_cache.find(token_key);
   if (lex_it == set.lexical_cache.end()) {
     const std::string lexical_language = lsp::detect_language(file.path);
     std::vector<std::vector<lexical_span>> per_line;
@@ -1525,7 +1534,7 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
       scan_lexical_line(lexical_language, line, in_block_comment, spans);
       per_line.push_back(std::move(spans));
     }
-    lex_it = set.lexical_cache.emplace(file.path, std::move(per_line)).first;
+    lex_it = set.lexical_cache.emplace(token_key, std::move(per_line)).first;
   }
   const std::vector<std::vector<lexical_span>> *lexical_ptr = &lex_it->second;
 
