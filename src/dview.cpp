@@ -25,6 +25,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -176,16 +177,23 @@ enum class app_command {
   FIND_OPEN,
   FIND_NEXT,
   FIND_PREVIOUS,
-  FIND_START_FORWARDS,  // find bar: RETURN or CTRL_N
-  FIND_START_BACKWARDS, // find bar: CTRL_P
-  CANCEL_INPUT_BAR,     // either bar: ESC cancels; the string lives on
-  GO_TO_LINE_OPEN,      // normal mode: CTRL_G opens the bar
-  GO_TO_LINE_JUMP,      // go-to bar: RETURN fires the jump
+  FIND_START_FORWARDS,   // find bar: RETURN or CTRL_N
+  FIND_START_BACKWARDS,  // find bar: CTRL_P
+  FIND_COMPLETE,         // find bar: TAB extends to a corpus candidate
+  FIND_UNCOMPLETE,       // find bar: SHIFT-TAB steps back through them
+  CANCEL_INPUT_BAR,      // either bar: ESC cancels; the string lives on
+  GO_TO_LINE_OPEN,       // normal mode: CTRL_G opens the bar
+  GO_TO_LINE_JUMP,       // go-to bar: RETURN fires the jump
+  WINDOW_NEXT,           // normal mode: TAB cycles to the next window
+  WINDOW_PREVIOUS,       // normal mode: SHIFT-TAB cycles backwards
 };
 
 // Normal mode — TEDI/otedi's control bindings plus dview's existing keys.
 // Printable 'n'/'p' are code points; KC symbols live above UNICODE_MAX, so
-// the two never collide in one map.
+// the two never collide in one map. TAB/SHIFT-TAB switch windows (Michael's
+// proposal 2027-01-01, overriding otedi's CTRL_PAGE_DOWN/UP at :409-410 —
+// the tables are data, so keys can return later); the WM's complete circle
+// carries the order (focus_next_window/focus_previous_window).
 const std::map<term::Key, app_command> NORMAL_MODE_BINDINGS = {
     {term::KC::CTRL_Q, app_command::QUIT},
     {'n', app_command::NEXT_CHANGE},
@@ -194,15 +202,21 @@ const std::map<term::Key, app_command> NORMAL_MODE_BINDINGS = {
     {term::KC::CTRL_N, app_command::FIND_NEXT},
     {term::KC::CTRL_P, app_command::FIND_PREVIOUS},
     {term::KC::CTRL_G, app_command::GO_TO_LINE_OPEN},
+    {term::KC::TABULATOR, app_command::WINDOW_NEXT},
+    {term::KC::SHIFT_TABULATOR, app_command::WINDOW_PREVIOUS},
 };
 
 // Field mode — otedi's search-bar table (otedi.fky:498-507): RETURN and
-// CTRL_N start the search forwards, CTRL_P backwards, ESC cancels. TAB
-// joins with increment B (completion from the reviewed text).
+// CTRL_N start the search forwards, CTRL_P backwards, ESC cancels. TAB and
+// SHIFT-TAB complete/uncomplete from the reviewed text (increment B; TEDI's
+// smart_completion shape). The go-to bar's table stays untouched — line
+// numbers do not complete.
 const std::map<term::Key, app_command> FIELD_MODE_BINDINGS = {
     {term::KC::RETURN, app_command::FIND_START_FORWARDS},
     {term::KC::CTRL_N, app_command::FIND_START_FORWARDS},
     {term::KC::CTRL_P, app_command::FIND_START_BACKWARDS},
+    {term::KC::TABULATOR, app_command::FIND_COMPLETE},
+    {term::KC::SHIFT_TABULATOR, app_command::FIND_UNCOMPLETE},
     {term::KC::ESCAPE, app_command::CANCEL_INPUT_BAR},
 };
 
@@ -248,6 +262,16 @@ struct find_state {
   int match_row = -1;             // display row of the current match
   int match_column = -1;          // byte offset within that row's text
   int match_length = 0;
+  // The completion session (TEDI's info fields, editor.fky:1689-1693):
+  // active while a prefix is set; the candidates are an insert-ordered
+  // set over the corpus (first-seen order, deduped). Cycling is BOUNDED —
+  // out of range at either end the field reverts to the bare prefix and
+  // the index stays (change_completion's unchanged-info return,
+  // editor.fky:1852-1861). The index is 0-based here (TEDI's is 1-based).
+  bool completion_active = false;
+  std::string completion_prefix;
+  std::vector<std::string> completion_candidates;
+  int completion_index = 0;
 };
 
 // The resolved review set for one run: where the repo lives, what to
@@ -393,6 +417,15 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
 void open_find_field(wm::WindowManager &wm, review_set &set);
 void close_find_field(wm::WindowManager &wm, review_set &set);
 void run_find_command(wm::WindowManager &wm, review_set &set, bool forwards);
+
+// Completion in the find field (TEDI's smart_completion shape — see the
+// definition for the anchors and adaptations): direction +1 = TAB
+// (forwards), -1 = SHIFT-TAB (backwards). No session yet: collect the
+// corpus, one candidate inserts directly, many open a session; session
+// live: cycle the index, bounded at both ends. The field's canvas
+// redraws after every call (the dispatch owns that — completion itself
+// touches no WM state).
+void run_field_completion(review_set &set, int direction);
 
 // Paint the current match as a reversed-colour span over its display row
 // — the cell-level overlay after all text layers (the list highlight's
@@ -1527,6 +1560,10 @@ void open_find_field(wm::WindowManager &wm, review_set &set) {
   set.find.field.set_text(set.find.search_text);
   set.find.field.set_cursor_position(
       static_cast<int>(set.find.field.text().size()));
+  // A fresh completion session per opening: the corpus belongs to the file
+  // selected NOW, and the field's text was just reset — a session carried
+  // over would cycle candidates against a prefix that is no longer there.
+  set.find.completion_active = false;
 
   wm::Window &bar = wm.create_window(*set.main_pane, "Find text");
   // The bar's exact height — one text line (Funky's SIZE = 1) — through
@@ -1625,6 +1662,150 @@ void run_find_command(wm::WindowManager &wm, review_set &set, bool forwards) {
   // Nothing found in this direction: report and keep the string (the next
   // CTRL_N/CTRL_P still works; ESC-free flow per TEDI).
   wm.show_message(0, 5, "No matching string found");
+}
+
+// ---------------------------------------------------------------------------
+// Completion in the find field — TEDI's smart_completion (editor.fky:1600-
+// 1875) adapted to the bar. The corpus is the selected file's display rows
+// in FILE ORDER (no outward spiral — that is the document case's
+// cursor-relative ordering; the find field has no corpus cursor). The
+// prefix is the identifier run immediately before the cursor
+// (match_back_identifier's letter/digit/'_' set, editor.fky:1831 — the
+// colon does NOT extend the prefix run); an empty prefix collects every
+// corpus word (TEDI's complete_prefix default). Corpus words are runs of
+// is_an_identifier_character characters — letter/digit/'_'/':'
+// (editor.fky:1874-1875), scanned byte-wise: the identifier set is ASCII,
+// so multi-byte sequences simply break runs. TEDI's '::' splitting of
+// collected words (add_identifier, editor.fky:1787-1802) is NOT ported —
+// namespace completion is a later call; corpus runs stay whole words.
+// Session semantics per TEDI: ONE candidate inserts directly without a
+// session; many open a session {prefix, candidates, index} and insert the
+// first (forwards) or last (backwards). Cycling is BOUNDED — out of range
+// at either end the field reverts to the bare prefix and the index stays
+// (change_completion's unchanged-info return, editor.fky:1852-1861).
+// ---------------------------------------------------------------------------
+
+// The corpus word character: TEDI's is_an_identifier_character.
+bool is_completion_word_character(char character) {
+  const unsigned char byte = static_cast<unsigned char>(character);
+  return std::isalnum(byte) || character == '_' || character == ':';
+}
+
+// The prefix-run character: TEDI's match_back_identifier set — the colon
+// is NOT in it (editor.fky:1831), even though it extends corpus words.
+bool is_completion_prefix_character(char character) {
+  const unsigned char byte = static_cast<unsigned char>(character);
+  return std::isalnum(byte) || character == '_';
+}
+
+// The start offset of the identifier run immediately before the cursor
+// (TEDI's match_back_identifier position, editor.fky:1817-1838). The
+// widget guarantees the cursor sits within [0, text size].
+int completion_run_start_before_cursor(const std::string &text, int cursor) {
+  int run_start = cursor;
+  while (run_start > 0 &&
+         is_completion_prefix_character(
+             text[static_cast<std::size_t>(run_start - 1)])) {
+    --run_start;
+  }
+  return run_start;
+}
+
+// The corpus words for a completion session (TEDI's collect_words +
+// add_word chain, editor.fky:1736-1815, adapted): identifier runs of every
+// display row in file order. `seen` is the insert-order set's membership
+// half (first-seen order wins, duplicates drop); `candidates` keeps that
+// order. The add_word filter: has_prefix(prefix) && word != prefix — a
+// word equal to the prefix is never a candidate (the field already holds
+// it), which the size check folds in.
+void collect_completion_candidates(const std::vector<diff_row> &rows,
+                                   const std::string &prefix,
+                                   std::vector<std::string> &candidates,
+                                   std::set<std::string> &seen) {
+  for (const diff_row &row : rows) {
+    std::size_t at = 0;
+    while (at < row.text.size()) {
+      if (!is_completion_word_character(row.text[at])) {
+        ++at;
+        continue;
+      }
+      const std::size_t run_start = at;
+      while (at < row.text.size() &&
+             is_completion_word_character(row.text[at])) {
+        ++at;
+      }
+      const std::string word = row.text.substr(run_start, at - run_start);
+      if (word.size() > prefix.size() &&
+          std::equal(prefix.begin(), prefix.end(), word.begin()) &&
+          seen.insert(word).second) {
+        candidates.push_back(word);
+      }
+    }
+  }
+}
+
+// Replace the field's prefix run with the candidate (TEDI's
+// insert_completion, editor.fky:1696-1698: the run before the cursor is
+// replaced by the word), cursor after the inserted word.
+void insert_completion_candidate(wm::text_editor &field, int run_start,
+                                 const std::string &candidate) {
+  const std::string text = field.text();
+  const int cursor = field.cursor_position();
+  std::string new_text = text.substr(0, static_cast<std::size_t>(run_start));
+  new_text += candidate;
+  new_text += text.substr(static_cast<std::size_t>(cursor));
+  field.set_text(new_text);
+  field.set_cursor_position(run_start +
+                            static_cast<int>(candidate.size()));
+}
+
+void run_field_completion(review_set &set, int direction) {
+  find_state &find = set.find;
+  const std::string text = find.field.text();
+  const int cursor = find.field.cursor_position();
+  const int run_start = completion_run_start_before_cursor(text, cursor);
+  const std::string prefix =
+      text.substr(static_cast<std::size_t>(run_start),
+                  static_cast<std::size_t>(cursor - run_start));
+
+  if (find.completion_active) {
+    // change_completion (editor.fky:1840-1872): the index steps; in range
+    // the candidate replaces the field's content from the prefix-run start
+    // (the field IS the line here — the document case's left/right split
+    // around the cursor collapses to that); out of range at either end the
+    // field reverts to the bare prefix and the session index stays.
+    const int stepped = find.completion_index + direction;
+    if (stepped < 0 ||
+        stepped >= static_cast<int>(find.completion_candidates.size())) {
+      find.field.set_text(find.completion_prefix);
+      find.field.set_cursor_position(
+          static_cast<int>(find.completion_prefix.size()));
+      return;
+    }
+    find.completion_index = stepped;
+    insert_completion_candidate(find.field, run_start,
+                                find.completion_candidates[stepped]);
+    return;
+  }
+
+  // start_completion (editor.fky:1616-1702): collect the corpus, then one
+  // candidate inserts directly without a session, many open one and insert
+  // the first (forwards) or last (backwards), none changes nothing.
+  const std::vector<diff_row> rows = selected_file_display_rows(set);
+  std::vector<std::string> candidates;
+  std::set<std::string> seen;
+  collect_completion_candidates(rows, prefix, candidates, seen);
+  if (candidates.empty()) {
+    return;
+  }
+  find.completion_active = true;
+  find.completion_prefix = prefix;
+  find.completion_candidates = std::move(candidates);
+  find.completion_index = direction > 0
+                             ? 0
+                             : static_cast<int>(find.completion_candidates.size()) - 1;
+  insert_completion_candidate(find.field, run_start,
+                              find.completion_candidates[find.completion_index]);
 }
 
 // The field's canvas: the widget's line at the bar's content origin in
@@ -2040,6 +2221,19 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
               run_goto_line_command(wm, set);
               break;
             }
+            case app_command::FIND_COMPLETE:
+            case app_command::FIND_UNCOMPLETE: {
+              // TAB/SHIFT-TAB complete from the reviewed text (increment
+              // B). Only the find bar's table binds them — line numbers do
+              // not complete — so this arm is reachable with find_bar true
+              // by construction of the table selection above.
+              run_field_completion(set,
+                                   key_event->code == term::KC::TABULATOR
+                                       ? 1
+                                       : -1);
+              draw_find_field_canvas(wm, set);  // the line follows the word
+              break;
+            }
             case app_command::CANCEL_INPUT_BAR:
               if (find_bar) {
                 close_find_field(wm, set);  // ESC cancels; string lives on
@@ -2092,6 +2286,17 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
             break;
           case app_command::FIND_PREVIOUS:
             run_find_command(wm, set, false);
+            break;
+          case app_command::WINDOW_NEXT:
+            // Michael's proposal (2027-01-01): TAB/SHIFT-TAB switch windows
+            // — the WM's complete circle through all windows in layout
+            // order. Bars and dialogs keep their keys (the bar branch ran
+            // first; the modal grab consumed TAB above), so this arm only
+            // sees plain desktop navigation.
+            wm.focus_next_window();
+            break;
+          case app_command::WINDOW_PREVIOUS:
+            wm.focus_previous_window();
             break;
           default:
             break;  // unbound keys pass through (none today)
