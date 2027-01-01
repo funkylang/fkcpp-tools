@@ -1,2 +1,4 @@
 # Build output (the Makefile's bin/ target).
 bin/
+__pycache__/
+*.pyc
