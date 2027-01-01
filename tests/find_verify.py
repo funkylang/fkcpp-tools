@@ -303,14 +303,19 @@ def main():
           "the completed string finds its line")
 
     # 8d. Window switching — TAB/SHIFT-TAB cycle the COMPLETE circle
-    #     through all windows (Michael's ruling, 2027-01-01). Focus is
-    #     visible as the title-bar tint: focused TEAL (0x00C0C0),
-    #     unfocused grey-teal (0x70A0A0) — read through the colour-aware
-    #     emulator fed from the same stream. Layout at COLS=100: the list
-    #     pane is 25 wide (compute_list_pane_width's narrow fallback),
-    #     the gutter column 25, the main pane from 26; both title bars
-    #     share the row carrying "Files". Before this section the bar
-    #     closures left focus on the LIST window.
+    #     through all windows (Michael's ruling, 2027-01-01). The desktop
+    #     now holds THREE windows: the commit list atop the left pane, the
+    #     file list below it, the main pane at the right — the layout order
+    #     is commits -> files -> main. Focus is visible as the title-bar
+    #     tint: focused TEAL (0x00C0C0), unfocused grey-teal (0x70A0A0) —
+    #     read through the colour-aware emulator fed from the same stream.
+    #     Layout at COLS=100: the list pane is 25 wide (compute_list_pane_
+    #     width's narrow fallback), the gutter column 25, the main pane
+    #     from 26; samples are col 2 (the left pane's title band) and
+    #     col 30 (the main title). The commits and main titles share the
+    #     top band row; the files title sits lower. Before this section
+    #     the find bar closed on RETURN — close_window's creation-order
+    #     successor is now the COMMITS window (the first-created band).
     FOCUSED_TINT = (0, 192, 192)
     UNFOCUSED_TINT = (112, 160, 160)
 
@@ -320,25 +325,41 @@ def main():
                 return i
         return -1
 
-    title = title_row_of("Files")
-    check(title != -1, "the title row carries the list window's title")
-    check(color.bg[title][2] == FOCUSED_TINT and
-          color.bg[title][30] == UNFOCUSED_TINT,
-          "focus starts on the list window (teal title, grey neighbour)")
+    commits_title = title_row_of("Commits")
+    files_title = title_row_of("Files")
+    check(commits_title != -1 and files_title != -1,
+          "the commit and file windows carry their titles")
+    check(color.bg[commits_title][2] == FOCUSED_TINT and
+          color.bg[files_title][2] == UNFOCUSED_TINT,
+          "focus starts on the commits window after the bar closed")
 
-    # TAB steps to the next window in layout order: the main pane.
+    # TAB steps down the left stack: the file list.
     send(KEY_TAB)
     drain(0.4)
-    check(color.bg[title][30] == FOCUSED_TINT and
-          color.bg[title][2] == UNFOCUSED_TINT,
-          "TAB moves focus across the pane boundary to the main window")
+    check(color.bg[files_title][2] == FOCUSED_TINT and
+          color.bg[commits_title][2] == UNFOCUSED_TINT,
+          "TAB steps from the commits window down to the file list")
 
-    # SHIFT-TAB completes the circle back to the list.
+    # TAB crosses the pane boundary: the main window.
+    send(KEY_TAB)
+    drain(0.4)
+    check(color.bg[commits_title][30] == FOCUSED_TINT and
+          color.bg[commits_title][2] == UNFOCUSED_TINT,
+          "TAB crosses the pane boundary to the main window")
+
+    # TAB past the last window wraps: the complete circle through THREE.
+    send(KEY_TAB)
+    drain(0.4)
+    check(color.bg[commits_title][2] == FOCUSED_TINT and
+          color.bg[commits_title][30] == UNFOCUSED_TINT,
+          "TAB past the main window wraps to the circle's first window")
+
+    # SHIFT-TAB wraps backwards across the whole desktop: back to main.
     send(KEY_SHIFT_TAB)
     drain(0.4)
-    check(color.bg[title][2] == FOCUSED_TINT and
-          color.bg[title][30] == UNFOCUSED_TINT,
-          "SHIFT-TAB cycles back — the complete circle wraps")
+    check(color.bg[commits_title][30] == FOCUSED_TINT and
+          color.bg[commits_title][2] == UNFOCUSED_TINT,
+          "SHIFT-TAB wraps backwards to the main window")
 
     # 8e. Per-session position memory (Michael, 2027-01-01: "only per
     #     session"). Scroll the main pane to the end, visit the second

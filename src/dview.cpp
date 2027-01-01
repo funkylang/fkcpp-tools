@@ -1,11 +1,13 @@
 // dview — the review application on the fkcpp libraries.
 //
-// The review unit is a CHANGE SET: the uncommitted changes of the current
-// repository when git status shows any, else the files touched by HEAD's
-// most recent commit (Michael's ruling 2026-12-25). A file-list pane on
-// the left carries the set; selecting a row shows the file in the main
-// pane with changed lines marked. The tool is read-only — reviewed files
-// are never touched, editing stays out of its scope entirely.
+// The review unit is a CHANGE SET (Michael's ruling 2026-12-25): the
+// commit list carries HEAD's ancestry plus — when the tree has changes
+// since the last commit — a virtual "worktree" entry at its top; the
+// file list shows the selected target's files and the main pane reviews
+// one of them with changed lines marked. At startup the worktree entry
+// is selected when the tree is dirty, else HEAD (Michael's default rule).
+// The tool is read-only — reviewed files are never touched, editing stays
+// out of its scope entirely.
 //
 // Usage: dview [PATH]   (PATH = repository root; default is the cwd)
 
@@ -26,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -248,6 +251,26 @@ struct review_file {
   wm::Window *window = nullptr;  // WM observation, may be nulled
 };
 
+// One entry of the commit list (Michael's design, 2027-01-01): the
+// virtual "worktree" entry — present when the tree has changes since the
+// last commit — or one commit of HEAD's ancestry. The selector keys the
+// per-session state: the same path denotes different contents and diffs
+// across commits, so view memory and walk state never live under a bare
+// path.
+struct review_target {
+  std::string selector;  // "worktree" or the commit's short hash
+  std::string display;   // list row text: "worktree" / "<hash> <subject>"
+  bool is_worktree = false;
+};
+
+// The per-session state key of one file: the selected target's selector
+// plus the path. Both memory maps (view position, n/p walk) key by it —
+// switching commits switches the content behind a path.
+using session_state_key = std::pair<std::string, std::string>;
+
+session_state_key state_key_for(const review_set &set,
+                                const std::string &path);
+
 // The find state (TEDI's shape, WITHOUT history — Michael's ruling: "We
 // need no search history"). The field is a regular one-text-line window
 // (Funky's create_window SIZE = 1, editor.fky:2157) hosting the shared
@@ -274,13 +297,18 @@ struct find_state {
   int completion_index = 0;
 };
 
-// The resolved review set for one run: where the repo lives, what to
-// compare, and the files in scope.
+// The resolved review set for one run: where the repo lives, the commit
+// list, and the files of the selected target.
 struct review_set {
-  std::string repo_path;         // absolute path of the repository root
-  std::string base_ref;          // "HEAD" or "" for working-tree compare
-  bool pending_changes = false;  // true: status showed >= 1 changed file
+  std::string repo_path;  // absolute path of the repository root
   std::vector<review_file> files;
+  // The commit list (Michael's design, 2027-01-01): the virtual worktree
+  // entry when the tree is dirty, then HEAD's ancestry via git log. The
+  // file list shows the SELECTED target's files; moving the commit cursor
+  // loads that target's files (the update_screen hook owns the transition).
+  std::vector<review_target> targets;
+  int selected_target = -1;  // index into targets; syncs with the cursor
+  wm::Window *commit_window = nullptr;  // WM observation, may be nulled
   wm::Window *list_window = nullptr;  // WM observation, may be nulled
   wm::Window *main_window = nullptr;  // WM observation, may be nulled
   // The main pane hosts the find bar window (open_find_field stacks it
@@ -306,26 +334,28 @@ struct review_set {
   // rows map through after_number ('+'/' ' rows only).
   std::map<std::string, std::vector<std::vector<lexical_span>>> lexical_cache;
   // The n/p walk state: the display row of the last change block jumped
-  // to, per file path. View-top alone loses track when a jump clamps at
-  // max scroll (the landed block sits BELOW the view top), so retracing
-  // needs memory of where the walk actually is.
-  std::map<std::string, int> diff_walk_state;
+  // to, per (target selector, file path) — the same path under different
+  // commits is different content, so a bare path would cross wires. View-
+  // top alone loses track when a jump clamps at max scroll (the landed
+  // block sits BELOW the view top), so retracing needs memory of where
+  // the walk actually is.
+  std::map<session_state_key, int> diff_walk_state;
   // The per-session view memory (Michael, settled 2027-01-01: "only per
   // session" — never persisted, the pure-reader rule stands): the
   // AFTER-file gutter line number each file was last left at, keyed by
-  // path. One review set per run, so the path identifies the content;
-  // when commit switching arrives the key must carry the commit too —
-  // the same path denotes different contents and diffs across commits
-  // (the walk state above migrates with it). A first visit opens at the
-  // top instead of inheriting the previous file's scroll offset.
-  std::map<std::string, int> file_view_memory;
+  // (target selector, path). A first visit opens at the top instead of
+  // inheriting the previous file's scroll offset.
+  std::map<session_state_key, int> file_view_memory;
   // Canvas redraw tracking (window-canvas concept Step 2): the canvases
   // are drawn on CONTENT change only; these observe what changed around
-  // them. The selection index the main canvas was last drawn for, and the
-  // list band's width when the list canvas was last drawn (the ellipsis
-  // clip width derives from the geometry — a resize redraws the list).
+  // them. The selection index the main canvas was last drawn for, the
+  // commit-list index that is loaded, and the list band's width when the
+  // list canvas was last drawn (the ellipsis clip width derives from the
+  // geometry — a resize redraws the list).
   int drawn_selection_index = -1;
+  int drawn_commit_index = -1;
   int drawn_list_band_width = -1;
+  int drawn_commit_band_width = -1;
 };
 
 // ---------------------------------------------------------------------------
@@ -337,10 +367,23 @@ struct review_set {
 std::string run_git(const std::string &repository,
                     const std::vector<std::string> &arguments);
 
-// Resolve the review set per Michael's default rule: `git status` shows
-// changed files -> those changes; otherwise HEAD's most recent commit.
-// Throws when the path is not a git repository or git fails.
+// Resolve the review set: the repo root, the commit list (the virtual
+// worktree entry when git status shows real file changes, then HEAD's
+// ancestry), and the selected target's files loaded. Throws when the path
+// is not a git repository, git fails, or there is nothing to review.
 review_set resolve_review_set(const std::string &path_argument);
+
+// Fill set.files with the SELECTED target's content: the worktree target
+// re-reads git status (fresh on every entry — the tree may have changed
+// under the session), a commit target reads its diff against the parent.
+void load_files_for_target(review_set &set);
+void load_worktree_files(review_set &set);
+void load_commit_files(review_set &set, const std::string &selector);
+
+// The commit list's 0-based selection, derived from the commit window's
+// cursor exactly like selected_file_index derives the file's — one read
+// path, no stale copy.
+int selected_target_index(const wm::Window &commit_window);
 
 // One row of the interleaved diff display: ' ' context, '-' removed
 // (before content), '+' added/changed (after content). after_number is
@@ -409,6 +452,20 @@ void build_review_layout(wm::WindowManager &wm, review_set &set,
 // Called on content change (load) and when the band geometry changed
 // underneath (resize hook in update_screen).
 void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set);
+
+// Draw the commit list into its window's canvas — one row per target
+// (the virtual worktree entry / "<hash> <subject>"), the same cursor-
+// window shape as the file list. Called on target switch and resize.
+void draw_commit_list_into_canvas(wm::WindowManager &wm, review_set &set);
+
+// One list window's canvas rows: the texts at their content rows, the
+// selected row reversed across the clip width, long rows ellipsis-
+// clipped — both lists share the shape; the windows and row sources
+// differ. The canvas is content-sized to the row count.
+void draw_string_list_rows(wm::Window &list_window,
+                           const wm::colour_scheme &scheme,
+                           const std::vector<std::string> &row_texts,
+                           int selected_index);
 
 // Draw the selected file's diff into the main window's canvas — the
 // interleaved display rows at their content rows: context plain, removed
@@ -590,15 +647,111 @@ review_set resolve_review_set(const std::string &path_argument) {
     set.repo_path.pop_back();
   }
 
-  // Michael's default rule: git status shows >= 1 changed file -> those
-  // changes; otherwise HEAD's most recent commit. The decision is made on
-  // the PARSED file list, not on the raw status string — only real files
-  // count (directories and empty paths never do).
+  // Michael's design (2027-01-01): the commit list carries HEAD's
+  // ancestry, plus — when git status shows changes since the last commit
+  // — a virtual "worktree" entry at its top. The decision is made on the
+  // PARSED status, not the raw string: only real files count (directories
+  // and empty paths never do).
   std::string status = run_git(set.repo_path, {"status", "--porcelain"});
+  bool tree_dirty = false;
+  {
+    std::size_t line_start = 0;
+    while (line_start <= status.size()) {
+      const std::size_t line_feed = status.find('\n', line_start);
+      if (line_feed == std::string::npos && line_start >= status.size()) {
+        break;
+      }
+      const std::size_t line_end =
+          line_feed == std::string::npos ? status.size() : line_feed;
+      const std::string line = status.substr(line_start, line_end - line_start);
+      if (line.size() >= 4) {
+        const std::string path = line.substr(3);
+        if (!path.empty() && path.back() != '/') {
+          tree_dirty = true;
+        }
+      }
+      if (line_feed == std::string::npos) {
+        break;
+      }
+      line_start = line_feed + 1;
+    }
+  }
+  if (tree_dirty) {
+    set.targets.push_back(review_target{"worktree", "worktree", true});
+  }
 
-  // Parse --porcelain: each line is "XY <path>" where XY are the staged/
-  // unstaged status codes. We care about the path and whether it's
-  // added (?), modified (M), or deleted (D).
+  // HEAD's ancestry: one "<short hash> <subject>" line per commit. The
+  // selector keys the per-session state; the display is the list row.
+  const std::string log =
+      run_git(set.repo_path, {"log", "--format=%h %s"});
+  std::size_t line_start = 0;
+  while (line_start <= log.size()) {
+    const std::size_t line_feed = log.find('\n', line_start);
+    if (line_feed == std::string::npos && line_start >= log.size()) {
+      break;
+    }
+    const std::size_t line_end =
+        line_feed == std::string::npos ? log.size() : line_feed;
+    const std::string line = log.substr(line_start, line_end - line_start);
+    if (!line.empty()) {
+      const std::size_t space = line.find(' ');
+      const std::string selector =
+          space == std::string::npos ? line : line.substr(0, space);
+      set.targets.push_back(review_target{selector, line, false});
+    }
+    if (line_feed == std::string::npos) {
+      break;
+    }
+    line_start = line_feed + 1;
+  }
+
+  if (set.targets.empty()) {
+    throw std::runtime_error("nothing to review — no commits and no "
+                             "pending changes");
+  }
+
+  // The startup target: the worktree entry when the tree is dirty (the
+  // default rule — pending changes first), else HEAD. Its files load now;
+  // the commit window's cursor starts on the same row in the layout.
+  set.selected_target = 0;
+  load_files_for_target(set);
+  return set;
+}
+
+// The per-session state key of one file under the SELECTED target.
+session_state_key state_key_for(const review_set &set,
+                                const std::string &path) {
+  const std::string selector =
+      (set.selected_target >= 0 &&
+       set.selected_target < static_cast<int>(set.targets.size()))
+          ? set.targets[static_cast<std::size_t>(set.selected_target)].selector
+          : std::string();
+  return {selector, path};
+}
+
+void load_files_for_target(review_set &set) {
+  set.files.clear();
+  if (set.selected_target < 0 ||
+      set.selected_target >= static_cast<int>(set.targets.size())) {
+    return;
+  }
+  const review_target &target =
+      set.targets[static_cast<std::size_t>(set.selected_target)];
+  if (target.is_worktree) {
+    load_worktree_files(set);
+  } else {
+    load_commit_files(set, target.selector);
+  }
+}
+
+// The worktree target's files: git status's pending changes, before =
+// HEAD's version, after = the working tree (or the reverse for added /
+// deleted files). Re-read on every entry — the tree may have changed
+// under the session. A failed per-file load leaves it empty: the paint
+// pass shows a blank band and the log carries the failure; the review
+// set survives and the user can still walk through it.
+void load_worktree_files(review_set &set) {
+  const std::string status = run_git(set.repo_path, {"status", "--porcelain"});
   std::size_t line_start = 0;
   while (line_start <= status.size()) {
     const std::size_t line_feed = status.find('\n', line_start);
@@ -612,15 +765,40 @@ review_set resolve_review_set(const std::string &path_argument) {
       const char index_x = line[0];
       const char index_y = line[1];
       const std::string path = line.substr(3);
-      // Skip directories — only real files to review. A counted entry
-      // sets pending_changes.
+      // Skip directories — only real files to review.
       if (!path.empty() && path.back() != '/') {
-        set.pending_changes = true;
         review_file file;
         file.path = path;
         file.is_added = (index_x == '?' && index_y == '?');
         file.is_deleted = (index_x == 'D' || index_y == 'D');
-        set.files.push_back(file);
+        try {
+          if (file.is_deleted) {
+            // Deleted: show the BEFORE content (from HEAD), marked removed.
+            const std::string before =
+                run_git(set.repo_path, {"show", "HEAD:" + file.path});
+            file.before_lines = split_into_lines(before);
+            file.lines = {};  // no after content
+          } else if (file.is_added) {
+            // Added: read from the working tree.
+            const std::string loaded =
+                posix::load_file(set.repo_path + "/" + file.path);
+            file.lines = split_into_lines(loaded);
+            file.before_lines = {};  // empty = added
+          } else {
+            // Modified: before from HEAD, after from the working tree.
+            const std::string before =
+                run_git(set.repo_path, {"show", "HEAD:" + file.path});
+            file.before_lines = split_into_lines(before);
+            const std::string after =
+                posix::load_file(set.repo_path + "/" + file.path);
+            file.lines = split_into_lines(after);
+          }
+        } catch (const std::exception &error) {
+          io::IoObject temp_io;  // local logging for this scope
+          temp_io.enable_logging(1);
+          temp_io.log("dview: cannot load " + file.path + ": " + error.what());
+        }
+        set.files.push_back(std::move(file));
       }
     }
     if (line_feed == std::string::npos) {
@@ -628,93 +806,61 @@ review_set resolve_review_set(const std::string &path_argument) {
     }
     line_start = line_feed + 1;
   }
+}
 
-  if (!set.files.empty()) {
-    // Load the after content from the working tree (or HEAD for deleted).
-    for (review_file &file : set.files) {
-      try {
-        if (file.is_deleted) {
-          // Deleted: show the BEFORE content (from HEAD), marked removed.
-          const std::string before =
-              run_git(set.repo_path, {"show", "HEAD:" + file.path});
-          file.before_lines = split_into_lines(before);
-          file.lines = {};  // no after content
-        } else if (file.is_added) {
-          // Added: read from the working tree.
-          const std::string loaded =
-              posix::load_file(set.repo_path + "/" + file.path);
-          file.lines = split_into_lines(loaded);
-          file.before_lines = {};  // empty = added
-        } else {
-          // Modified: before from HEAD, after from the working tree.
-          const std::string before =
-              run_git(set.repo_path, {"show", "HEAD:" + file.path});
-          file.before_lines = split_into_lines(before);
-          const std::string after =
-              posix::load_file(set.repo_path + "/" + file.path);
-          file.lines = split_into_lines(after);
-        }
-      } catch (const std::exception &error) {
-        // A failed load leaves the file empty — the paint pass shows a
-        // blank band and the log carries the failure. The review set
-        // survives; the user can still walk through it.
-        io::IoObject temp_io;  // local logging for this scope
-        temp_io.enable_logging(1);
-        temp_io.log("dview: cannot load " + file.path + ": " + error.what());
-      }
+// A commit target's files: the paths it touched (git show's name-only
+// listing), each with after = the commit's version and before = its
+// parent's. A failing `show` names the edge: no parent version = added
+// by the commit (or a root commit — every line new); no commit version =
+// deleted by it. MERGE COMMIT LIMIT (v1, documented): git show lists
+// nothing for a merge without -m/--cc, so a merge entry reviews as an
+// empty file list — combined-diff review is a later call if Michael
+// wants it.
+void load_commit_files(review_set &set, const std::string &selector) {
+  const std::string names =
+      run_git(set.repo_path, {"show", "--name-only", "--format=", selector});
+  std::size_t line_start = 0;
+  while (line_start <= names.size()) {
+    const std::size_t line_feed = names.find('\n', line_start);
+    if (line_feed == std::string::npos && line_start >= names.size()) {
+      break;
     }
-  } else {
-    // No pending changes (clean tree): review HEAD's most recent commit.
-    // List the files it touched (git show --name-only HEAD), then for
-    // each, before = HEAD^, after = HEAD.
-    set.base_ref = "HEAD";
-    const std::string head_files =
-        run_git(set.repo_path, {"show", "--name-only", "--format=", "HEAD"});
-    std::size_t line_start = 0;
-    while (line_start <= head_files.size()) {
-      const std::size_t line_feed = head_files.find('\n', line_start);
-      if (line_feed == std::string::npos && line_start >= head_files.size()) {
-        break;
-      }
-      const std::size_t line_end =
-          line_feed == std::string::npos ? head_files.size() : line_feed;
-      const std::string path =
-          head_files.substr(line_start, line_end - line_start);
-      if (!path.empty()) {
-        review_file file;
-        file.path = path;
-        set.files.push_back(file);
-      }
-      if (line_feed == std::string::npos) {
-        break;
-      }
-      line_start = line_feed + 1;
-    }
-    // For each file: before from HEAD^, after from HEAD. Deleted files in
-    // HEAD's commit have no after content — same shape as pending.
-    for (review_file &file : set.files) {
+    const std::size_t line_end =
+        line_feed == std::string::npos ? names.size() : line_feed;
+    const std::string path = names.substr(line_start, line_end - line_start);
+    if (!path.empty()) {
+      review_file file;
+      file.path = path;
       try {
         const std::string after =
-            run_git(set.repo_path, {"show", "HEAD:" + file.path});
+            run_git(set.repo_path, {"show", selector + ":" + path});
         file.lines = split_into_lines(after);
       } catch (const std::exception &) {
-        // Deleted in HEAD: no after content. Try the before from HEAD^.
-        file.is_deleted = true;
-        file.lines = {};
+        file.is_deleted = true;  // no version in the commit — removed by it
       }
       try {
-        const std::string before =
-            run_git(set.repo_path, {"show", "HEAD^:" + file.path});
+        const std::string before = run_git(
+            set.repo_path, {"show", selector + "^:" + path});
         file.before_lines = split_into_lines(before);
       } catch (const std::exception &) {
-        // Added in HEAD's commit: no before content.
-        file.is_added = true;
-        file.before_lines = {};
+        file.is_added = true;  // no parent version — added (or root commit)
       }
+      set.files.push_back(std::move(file));
     }
+    if (line_feed == std::string::npos) {
+      break;
+    }
+    line_start = line_feed + 1;
   }
+}
 
-  return set;
+int selected_target_index(const wm::Window &commit_window) {
+  // The commit selection's single read path — selected_file_index's shape
+  // on the commit window: 1-based cursor to 0-based index, no cursor = -1.
+  if (!commit_window.cursor_row.has_value()) {
+    return -1;
+  }
+  return *commit_window.cursor_row - 1;
 }
 
 std::vector<diff_row> compute_display_rows(
@@ -843,7 +989,8 @@ void jump_selected_file_to_diff(review_set &set, int direction) {
   // n/p then mean "next/previous from what I am looking at".
   const int view_top = set.main_window->first_visible_row - 1;
   int anchor = view_top;
-  const auto walk_it = set.diff_walk_state.find(file.path);
+  const session_state_key walk_key = state_key_for(set, file.path);
+  const auto walk_it = set.diff_walk_state.find(walk_key);
   if (walk_it != set.diff_walk_state.end()) {
     const int walked = walk_it->second;
     const int band_rows = set.main_window->viewport_height();
@@ -854,7 +1001,7 @@ void jump_selected_file_to_diff(review_set &set, int direction) {
 
   const int landed = jump_to_diff(set.main_window, rows, anchor, direction);
   if (landed >= 0) {
-    set.diff_walk_state[file.path] = landed;
+    set.diff_walk_state[walk_key] = landed;
   }
 }
 
@@ -1079,19 +1226,26 @@ void build_review_layout(wm::WindowManager &wm, review_set &set,
   const int list_width = compute_list_pane_width(terminal_width);
   wm.set_pane_width(list_pane, list_width);
 
-  // The list window stacks in the left column, the main window in the
-  // right one.
+  // The left column stacks TWO windows (Michael's design, 2027-01-01):
+  // the commit list on top, the file list below — creation order is the
+  // band stack's top-to-bottom order. Variable bands distribute EVENLY
+  // (Funky's bresenham shape), so a long history scrolls inside its own
+  // band instead of squeezing the file list. The right column carries
+  // the main window alone.
+  wm::Window &commit_window = wm.create_window(list_pane, "Commits");
   wm::Window &list_window = wm.create_window(list_pane, "Files");
   wm::Window &main_window = wm.create_window(main_pane, "Main");
 
   // Wire close notifications: a CLOSE-button press destroys the window
   // under the app's feet; the notification nulls the observation instead
   // of leaving a dangling pointer for the paint pass.
+  commit_window.on_close = [&set] { set.commit_window = nullptr; };
   list_window.on_close = [&set] { set.list_window = nullptr; };
   main_window.on_close = [&set] { set.main_window = nullptr; };
 
   // Track the window pointers in the review set (the WM does not expose
   // all_windows(); the app owns the observations).
+  set.commit_window = &commit_window;
   set.list_window = &list_window;
   set.main_window = &main_window;
   set.main_pane = &main_pane;
@@ -1110,16 +1264,18 @@ void build_review_layout(wm::WindowManager &wm, review_set &set,
     main_window.content_width = longest_line;
   }
 
-  // The list window has no content of its own — it's a UI pane. Its
-  // content extent is the number of files (for scrolling).
+  // The list windows have no content of their own — they're UI panes.
+  // Their content extents are the row counts (for scrolling).
   list_window.content_height = static_cast<int>(set.files.size());
   list_window.content_width = list_width - 2;  // minus scrollbar slot
+  commit_window.content_height = static_cast<int>(set.targets.size());
+  commit_window.content_width = list_width - 2;
 
-  // The list window is a CURSOR WINDOW (TEDI's USE_CURSOR pattern,
+  // Both lists are CURSOR WINDOWS (TEDI's USE_CURSOR pattern,
   // editor.fky:2134): cursor_row IS the selection, in the WM's 1-based
   // logical content coordinates. The WM's move ops already implement the
   // cursor branch (window_manager.fky's two-branch move_up/move_down), so
-  // arrows navigate the list — when it has focus — and check_contents
+  // arrows navigate a list — when it has focus — and check_contents
   // scroll-follows the cursor inside update(). dview reads cursor_row back
   // as the selection index; there is no app-side arrow handling at all.
   if (!set.files.empty()) {
@@ -1127,6 +1283,15 @@ void build_review_layout(wm::WindowManager &wm, review_set &set,
   } else {
     list_window.cursor_row.reset();  // empty list: no cursor
   }
+  // The commit cursor starts on the startup target's row — resolve
+  // loaded that target's files, so the drawn state and the cursor agree
+  // from the first pass (drawn_commit_index records the same fact).
+  if (!set.targets.empty()) {
+    commit_window.cursor_row = set.selected_target + 1;
+  } else {
+    commit_window.cursor_row.reset();
+  }
+  set.drawn_commit_index = set.selected_target;
 
   // Focus the LIST at startup (settled 2026-12-26): picking a file is the
   // user's first action in a review tool, and arrows only navigate the
@@ -1149,7 +1314,7 @@ int selected_file_index(const wm::Window &list_window) {
 
 void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
   // Draw every file row into the list window's canvas at its content row
-  // (window-canvas concept Step 2): the WM's blit places the visible
+  // — window-canvas concept Step 2: the WM's blit places the visible
   // slice, so scrolling needs no app work — and unlike the old per-pass
   // paint (which ignored first_visible_row), the canvas model keeps rows
   // and scroll offset in lockstep by construction. The selection highlight
@@ -1160,31 +1325,65 @@ void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
     return;  // closed by its button — the pane is gone
   }
   const wm::colour_scheme &scheme = wm.current_colour_scheme();
-  const int selected_index = selected_file_index(*list_window);
+  set.drawn_list_band_width = list_window->viewport_width();
 
+  std::vector<std::string> row_texts;
+  row_texts.reserve(set.files.size());
+  for (const review_file &file : set.files) {
+    row_texts.push_back(file.path);
+  }
+  draw_string_list_rows(*list_window, scheme, row_texts,
+                        selected_file_index(*list_window));
+}
+
+void draw_commit_list_into_canvas(wm::WindowManager &wm, review_set &set) {
+  // The commit list's rows — the virtual worktree entry and HEAD's
+  // ancestry ("worktree" / "<hash> <subject>") — in the file list's
+  // cursor-window shape.
+  wm::Window *commit_window = set.commit_window;
+  if (commit_window == nullptr) {
+    return;  // closed by its button — the pane is gone
+  }
+  const wm::colour_scheme &scheme = wm.current_colour_scheme();
+  set.drawn_commit_band_width = commit_window->viewport_width();
+
+  std::vector<std::string> row_texts;
+  row_texts.reserve(set.targets.size());
+  for (const review_target &target : set.targets) {
+    row_texts.push_back(target.display);
+  }
+  draw_string_list_rows(*commit_window, scheme, row_texts,
+                        selected_target_index(*commit_window));
+}
+
+// One list window's canvas rows — both lists share the shape: the texts
+// at their content rows, the selected row reversed across the clip width,
+// long rows ellipsis-clipped. The canvas is content-sized to the row
+// count; the WM's blit places the visible slice.
+void draw_string_list_rows(wm::Window &list_window,
+                           const wm::colour_scheme &scheme,
+                           const std::vector<std::string> &row_texts,
+                           int selected_index) {
   // The clip width for row text: the reserved viewport minus the
   // separator column — with the vertical bar showing the highlight ends
   // one column before the rule; without it, at the band edge. Geometry-
-  // derived — the resize hook in update_screen redraws when the viewport
-  // changes underneath (a resize, or the bar arming on a file-count
-  // change, which redraws anyway).
-  const int clip_width = std::max(1, list_window->viewport_width() - 1);
-  set.drawn_list_band_width = list_window->viewport_width();
+  // derived; the resize hooks in update_screen redraw when the viewport
+  // changes underneath (a resize, or a bar arming on a row-count change,
+  // which redraws anyway).
+  const int clip_width = std::max(1, list_window.viewport_width() - 1);
 
-  // The canvas is content-sized: one row per file, uniform clip width.
-  list_window->set_content_size(clip_width, static_cast<int>(set.files.size()));
-  list_window->canvas.set_bg_color(scheme.background_colour);
-  list_window->canvas.set_fg_color(scheme.text_colour);
-  list_window->canvas.clear_text_attributes();
-  list_window->canvas.clear();
+  // The canvas is content-sized: one row per text, uniform clip width.
+  list_window.set_content_size(clip_width, static_cast<int>(row_texts.size()));
+  list_window.canvas.set_bg_color(scheme.background_colour);
+  list_window.canvas.set_fg_color(scheme.text_colour);
+  list_window.canvas.clear_text_attributes();
+  list_window.canvas.clear();
 
-  for (int row = 0; row < static_cast<int>(set.files.size()); ++row) {
-    const review_file &file = set.files[static_cast<std::size_t>(row)];
-
-    // The row text: indent + path, ellipsis-clipped to the canvas width
-    // (long paths end in an ellipsis instead of being hard-cut at the
-    // band edge — the UX the clipping fix settled on).
-    std::string row_text = " " + file.path;
+  for (int row = 0; row < static_cast<int>(row_texts.size()); ++row) {
+    // The row text: indent + text, ellipsis-clipped to the canvas width
+    // (long rows end in an ellipsis instead of being hard-cut at the band
+    // edge — the UX the clipping fix settled on).
+    std::string row_text = " " + row_texts[static_cast<std::size_t>(row)];
     if (row_text.size() > static_cast<std::size_t>(clip_width)) {
       row_text = row_text.substr(0, static_cast<std::size_t>(clip_width - 1)) +
                  "\u2026";
@@ -1193,19 +1392,19 @@ void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
     // The selected row: reverse video across the canvas width (the old
     // band-width highlight), then the text in the swapped pair.
     if (row == selected_index) {
-      list_window->canvas.set_bg_color(scheme.text_colour);
-      list_window->canvas.set_fg_color(scheme.background_colour);
-      list_window->canvas.draw_text(
+      list_window.canvas.set_bg_color(scheme.text_colour);
+      list_window.canvas.set_fg_color(scheme.background_colour);
+      list_window.canvas.draw_text(
           0, row, std::string(static_cast<std::size_t>(clip_width), ' '));
     } else {
-      list_window->canvas.set_bg_color(scheme.background_colour);
-      list_window->canvas.set_fg_color(scheme.text_colour);
+      list_window.canvas.set_bg_color(scheme.background_colour);
+      list_window.canvas.set_fg_color(scheme.text_colour);
     }
-    list_window->canvas.draw_text(0, row, row_text);
+    list_window.canvas.draw_text(0, row, row_text);
 
     // Reset colours after the row.
-    list_window->canvas.set_bg_color(scheme.background_colour);
-    list_window->canvas.set_fg_color(scheme.text_colour);
+    list_window.canvas.set_bg_color(scheme.background_colour);
+    list_window.canvas.set_fg_color(scheme.text_colour);
   }
 }
 
@@ -1498,7 +1697,7 @@ void remember_file_view_position(review_set &set) {
   for (int i = view_top; i < static_cast<int>(rows.size()); ++i) {
     const int number = rows[static_cast<std::size_t>(i)].after_number;
     if (number > 0) {
-      set.file_view_memory[file.path] = number;
+      set.file_view_memory[state_key_for(set, file.path)] = number;
       return;
     }
   }
@@ -1522,7 +1721,8 @@ void restore_file_view_position(review_set &set) {
   }
   const review_file &file =
       set.files[static_cast<std::size_t>(selected_index)];
-  const auto memory_it = set.file_view_memory.find(file.path);
+  const auto memory_it =
+      set.file_view_memory.find(state_key_for(set, file.path));
   if (memory_it == set.file_view_memory.end()) {
     set.main_window->first_visible_row = 1;  // a first visit opens at the top
     return;
@@ -2247,7 +2447,33 @@ void update_screen(io::IoObject &io, term::Terminal &terminal,
   // update then clears + blits + paints chrome and returns the diff.
   const int selected_index =
       set.list_window != nullptr ? selected_file_index(*set.list_window) : -1;
-  if (selected_index != set.drawn_selection_index) {
+  const int commit_index = set.commit_window != nullptr
+                               ? selected_target_index(*set.commit_window)
+                               : -1;
+  if (commit_index >= 0 && commit_index != set.drawn_commit_index &&
+      commit_index < static_cast<int>(set.targets.size())) {
+    // Target switch (Michael's commit list): remember the leaving file's
+    // place under the OLD target key first, load the new target's files,
+    // reset the file cursor, drop the find match (a match belongs to
+    // content, not to the string — the string itself lives on), then put
+    // the entered file back where its own key left it.
+    remember_file_view_position(set);
+    set.selected_target = commit_index;
+    load_files_for_target(set);
+    set.find.match_row = -1;
+    if (set.list_window != nullptr) {
+      if (set.files.empty()) {
+        set.list_window->cursor_row.reset();
+      } else {
+        set.list_window->cursor_row = 1;
+      }
+    }
+    set.drawn_commit_index = commit_index;
+    draw_commit_list_into_canvas(wm, set);  // the highlight moved
+    draw_main_content_into_canvas(wm, set);  // updates drawn_selection_index
+    restore_file_view_position(set);  // the entered file's own place
+    draw_file_list_into_canvas(wm, set);
+  } else if (selected_index != set.drawn_selection_index) {
     remember_file_view_position(set);  // the leaving file's place, first
     draw_main_content_into_canvas(wm, set);  // updates drawn_selection_index
     restore_file_view_position(set);  // the entered file's own place
@@ -2256,6 +2482,10 @@ void update_screen(io::IoObject &io, term::Terminal &terminal,
   if (set.list_window != nullptr &&
       set.list_window->viewport_width() != set.drawn_list_band_width) {
     draw_file_list_into_canvas(wm, set);
+  }
+  if (set.commit_window != nullptr &&
+      set.commit_window->viewport_width() != set.drawn_commit_band_width) {
+    draw_commit_list_into_canvas(wm, set);
   }
   // The input bars' canvases follow the viewport width while open (a
   // resize re-clips the widget's line; typing redraws at its key site).
