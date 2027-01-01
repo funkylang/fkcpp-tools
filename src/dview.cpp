@@ -900,6 +900,15 @@ int selected_target_index(const wm::Window &commit_window) {
   return *commit_window.cursor_row - 1;
 }
 
+// The diff-table cell cap (self-review 2027-01-01, finding 3): the LCS
+// DP table is (n+1)×(m+1) ints — measured 1.6 GB peak RSS on a 20k×20k
+// line pair, unbounded beyond. The cap admits files up to ~5k×5k lines
+// (~100 MB); past it the walk degrades to the prefix/suffix trim below.
+// Git itself diffs the same 20k pair in milliseconds — the full-table
+// engine is a later increment (a concept is staged for it); this guard
+// keeps the tool usable on lock files and vendor code today.
+constexpr std::size_t DIFF_TABLE_CELL_CAP = 25000000;
+
 std::vector<diff_row> compute_display_rows(
     const std::vector<std::string> &before,
     const std::vector<std::string> &after) {
@@ -913,6 +922,37 @@ std::vector<diff_row> compute_display_rows(
 
   std::vector<diff_row> rows;
   if (n == 0 && m == 0) {
+    return rows;
+  }
+
+  // Past the cap: the common prefix/suffix trim — O(n+m), no table. The
+  // unchanged head and tail stay context; the middle renders as one
+  // removed block then one added block (the patch convention's shape).
+  // That is exactly what a human skimming a huge diff wants, and it
+  // degrades to the plain shape when nothing trims (a full rewrite).
+  if ((n + 1) * (m + 1) > DIFF_TABLE_CELL_CAP) {
+    std::size_t prefix = 0;
+    while (prefix < n && prefix < m && before[prefix] == after[prefix]) {
+      ++prefix;
+    }
+    std::size_t suffix = 0;
+    while (suffix < n - prefix && suffix < m - prefix &&
+           before[n - 1 - suffix] == after[m - 1 - suffix]) {
+      ++suffix;
+    }
+    for (std::size_t i = 0; i < prefix; ++i) {
+      rows.push_back(diff_row{' ', before[i], static_cast<int>(i + 1)});
+    }
+    for (std::size_t i = prefix; i + suffix < n; ++i) {
+      rows.push_back(diff_row{'-', before[i], 0});
+    }
+    for (std::size_t j = prefix; j + suffix < m; ++j) {
+      rows.push_back(diff_row{'+', after[j], static_cast<int>(j + 1)});
+    }
+    for (std::size_t s = 0; s < suffix; ++s) {
+      const std::size_t j = m - suffix + s;
+      rows.push_back(diff_row{' ', after[j], static_cast<int>(j + 1)});
+    }
     return rows;
   }
 
