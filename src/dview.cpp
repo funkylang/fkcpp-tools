@@ -15,6 +15,8 @@
 #include <fkcpp/key_scan.hpp>
 #include <fkcpp/lsp/client.hpp>
 #include <fkcpp/terminal.hpp>
+#include <fkcpp/unicode.hpp>         // decode_next / char_width (the find's cell spans)
+#include <fkcpp/wm/text_editor.hpp>  // the shared editor widget — the find field
 #include <fkcpp/wm/window_manager.hpp>
 
 #include <algorithm>
@@ -157,6 +159,56 @@ diff_colors diff_colors_for(const wm::colour_scheme &scheme) {
   return {0x5F1010, 0x105F10};
 }
 
+// ---------------------------------------------------------------------------
+// Commands and bindings — the golden rule (settled 2027-01-01): NEVER force
+// a key-binding on a human; every keyboard operation is a NAMED command and
+// the key→command map is DATA. TEDI's split — the command table in
+// editor.fky vs the binding maps (otedi.fky:401-405 global, :498-507 the
+// search bar's own) — so redefining keys never means hunting code. Increment
+// D adds the per-user binding file; these tables are its built-in fallback
+// and its load target.
+// ---------------------------------------------------------------------------
+enum class app_command {
+  NONE,
+  QUIT,
+  NEXT_CHANGE,
+  PREV_CHANGE,
+  FIND_OPEN,
+  FIND_NEXT,
+  FIND_PREVIOUS,
+  FIND_START_FORWARDS,  // field mode: RETURN or CTRL_N
+  FIND_START_BACKWARDS, // field mode: CTRL_P
+  FIND_CANCEL,          // field mode: ESC
+};
+
+// Normal mode — TEDI/otedi's control bindings plus dview's existing keys.
+// Printable 'n'/'p' are code points; KC symbols live above UNICODE_MAX, so
+// the two never collide in one map.
+const std::map<term::Key, app_command> NORMAL_MODE_BINDINGS = {
+    {term::KC::CTRL_Q, app_command::QUIT},
+    {'n', app_command::NEXT_CHANGE},
+    {'p', app_command::PREV_CHANGE},
+    {term::KC::CTRL_F, app_command::FIND_OPEN},
+    {term::KC::CTRL_N, app_command::FIND_NEXT},
+    {term::KC::CTRL_P, app_command::FIND_PREVIOUS},
+};
+
+// Field mode — otedi's search-bar table (otedi.fky:498-507): RETURN and
+// CTRL_N start the search forwards, CTRL_P backwards, ESC cancels. TAB
+// joins with increment B (completion from the reviewed text).
+const std::map<term::Key, app_command> FIELD_MODE_BINDINGS = {
+    {term::KC::RETURN, app_command::FIND_START_FORWARDS},
+    {term::KC::CTRL_N, app_command::FIND_START_FORWARDS},
+    {term::KC::CTRL_P, app_command::FIND_START_BACKWARDS},
+    {term::KC::ESCAPE, app_command::FIND_CANCEL},
+};
+
+app_command command_for_key(const std::map<term::Key, app_command> &bindings,
+                            term::Key code) {
+  const auto binding = bindings.find(code);
+  return binding == bindings.end() ? app_command::NONE : binding->second;
+}
+
 // One file of the review set. `lines` is the AFTER content (working tree
 // for pending changes, HEAD's commit for a committed change set);
 // `before_lines` is empty for added files and filled for modified ones —
@@ -170,6 +222,22 @@ struct review_file {
   wm::Window *window = nullptr;  // WM observation, may be nulled
 };
 
+// The find state (TEDI's shape, WITHOUT history — Michael's ruling: "We
+// need no search history"). The field is a regular one-text-line window
+// (Funky's create_window SIZE = 1, editor.fky:2157) hosting the shared
+// text_editor widget; it CLOSES when the search fires (TEDI's
+// close_window), so cycling never covers the document. The search string
+// survives the closure — CTRL_N/CTRL_P then repeat with zero UI.
+struct find_state {
+  bool field_open = false;
+  wm::text_editor field;          // the edit line itself (widget A2)
+  bool has_search_string = false; // a search has run at least once
+  std::string search_text;        // the last executed string
+  int match_row = -1;             // display row of the current match
+  int match_column = -1;          // byte offset within that row's text
+  int match_length = 0;
+};
+
 // The resolved review set for one run: where the repo lives, what to
 // compare, and the files in scope.
 struct review_set {
@@ -179,6 +247,12 @@ struct review_set {
   std::vector<review_file> files;
   wm::Window *list_window = nullptr;  // WM observation, may be nulled
   wm::Window *main_window = nullptr;  // WM observation, may be nulled
+  // The main pane hosts the find bar window (open_find_field stacks it
+  // below the document); dview never removes panes, so the pointer stays
+  // valid for the run (the pane-invalidation rule: until remove_pane).
+  wm::Pane *main_pane = nullptr;
+  find_state find;                        // the search state (above)
+  wm::Window *find_bar_window = nullptr;  // WM observation, may be nulled
   std::unique_ptr<lsp::Client>
       lsp_client;  // LSP client for semantic tokens
   std::map<std::string, std::vector<lsp::SemanticToken>>
@@ -290,6 +364,26 @@ void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set);
 // lexical accents ride along. Called on selection change and load.
 void draw_main_content_into_canvas(wm::WindowManager &wm,
                                    review_set &set);
+
+// The find actions (TEDI's flow without history): open_field creates the
+// one-line bar window and focuses it; close_field destroys it again;
+// run_find_command searches the selected file's display rows from the view
+// edge (first search) or past the last match (repeats), lands the match
+// highlighted + scrolled into view, and reports "no match" through the
+// message line at the ends (TEDI-faithful: no wrap, the string persists).
+void open_find_field(wm::WindowManager &wm, review_set &set);
+void close_find_field(wm::WindowManager &wm, review_set &set);
+void run_find_command(wm::WindowManager &wm, review_set &set, bool forwards);
+
+// Paint the current match as a reversed-colour span over its display row
+// — the cell-level overlay after all text layers (the list highlight's
+// swap pattern). A no-op when no match is live.
+void paint_find_match_highlight(review_set &set);
+
+// The field's canvas: the widget's line at the bar's content origin in
+// the scheme's colours, redrawn on every keystroke (the canvas IS the
+// window's content — the WM blits it).
+void draw_find_field_canvas(wm::WindowManager &wm, review_set &set);
 
 // The viewport-pinned chrome the canvases cannot carry: the list pane's
 // separator rule and the main pane's change-overview bar. Painted
@@ -920,6 +1014,7 @@ void build_review_layout(wm::WindowManager &wm, review_set &set,
   // all_windows(); the app owns the observations).
   set.list_window = &list_window;
   set.main_window = &main_window;
+  set.main_pane = &main_pane;
 
   // The main window shows the selected file — set its extents and wire it
   // into the review_file vector (v1: one window per run, showing one file
@@ -1292,6 +1387,232 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
     main_window->canvas.set_fg_color(scheme.text_colour);
     main_window->canvas.clear_text_attributes();
   }
+
+  // The find highlight rides on top of every text layer — a live match is
+  // part of the canvas content now, blitted and scrolled like the rest.
+  paint_find_match_highlight(set);
+}
+
+// The selected file's display rows — the text the find searches and the
+// main pane shows (context + removed + added, everything visible). Empty
+// when nothing is selected or no window exists yet.
+std::vector<diff_row> selected_file_display_rows(const review_set &set) {
+  if (set.files.empty() || set.list_window == nullptr ||
+      set.main_window == nullptr) {
+    return {};
+  }
+  const int selected = selected_file_index(*set.list_window);
+  if (selected < 0 || selected >= static_cast<int>(set.files.size())) {
+    return {};
+  }
+  const review_file &file = set.files[static_cast<std::size_t>(selected)];
+  return compute_display_rows(file.before_lines, file.lines);
+}
+
+// The cell column a byte column starts at on one display row: decoding
+// from the row start counts cells (a wide glyph occupies two). A match
+// starting mid-code-point is the documented pathological case — the walk
+// lands on the glyph containing it.
+int cell_column_of(const std::string &text, int byte_column) {
+  int cells = 0;
+  std::size_t at = 0;
+  const std::size_t stop = static_cast<std::size_t>(std::max(0, byte_column));
+  while (at < stop && at < text.size()) {
+    std::size_t after = at;
+    const char32_t code_point = unicode::decode_next(
+        reinterpret_cast<const uint8_t *>(text.data()), text.size(), &after);
+    cells += unicode::char_width(code_point);
+    at = after;
+  }
+  return cells;
+}
+
+// Paint the current match as a reversed-colour span over its display row —
+// the cell-level overlay after all text layers (the list highlight's swap
+// pattern: colours exchanged per cell, attributes riding along in the
+// copy). Stale spans (row or column past the content) are no-ops.
+void paint_find_match_highlight(review_set &set) {
+  const find_state &find = set.find;
+  if (find.match_row < 0 || set.main_window == nullptr) {
+    return;  // no live match
+  }
+  const std::vector<diff_row> rows = selected_file_display_rows(set);
+  if (find.match_row >= static_cast<int>(rows.size())) {
+    return;
+  }
+  const diff_row &row = rows[static_cast<std::size_t>(find.match_row)];
+  if (find.match_column < 0 || find.match_length <= 0 ||
+      static_cast<std::size_t>(find.match_column) >= row.text.size()) {
+    return;
+  }
+
+  // The gutter width of the selected file (the same number the draw walk
+  // used — text starts at that column).
+  const int selected = selected_file_index(*set.list_window);
+  const review_file &file = set.files[static_cast<std::size_t>(selected)];
+  const int gutter = line_number_gutter_width(file);
+
+  // The match's cell span: its start cell, and the cells its own code
+  // points occupy (wide glyphs count two).
+  const int start_cell = cell_column_of(row.text, find.match_column);
+  const std::size_t match_end = std::min(
+      row.text.size(),
+      static_cast<std::size_t>(find.match_column + find.match_length));
+  int span_cells = 0;
+  std::size_t pos = static_cast<std::size_t>(find.match_column);
+  while (pos < match_end) {
+    std::size_t after = pos;
+    const char32_t code_point = unicode::decode_next(
+        reinterpret_cast<const uint8_t *>(row.text.data()), row.text.size(),
+        &after);
+    span_cells += unicode::char_width(code_point);
+    pos = after;
+  }
+
+  // Reverse every cell of the span: read, swap colours, write back.
+  for (int i = 0; i < span_cells; ++i) {
+    const int column = gutter + start_cell + i;
+    if (column >= set.main_window->canvas.width) {
+      break;  // past the canvas extent — nothing to reverse there
+    }
+    term::Cell cell = set.main_window->canvas.get_cell(column, find.match_row);
+    std::swap(cell.fg_color, cell.bg_color);
+    set.main_window->canvas.set_cell(column, find.match_row, cell);
+  }
+}
+
+// Open the find field: a regular one-text-line window in the MAIN pane
+// (Funky's create_window SIZE = 1 shape — TEDI's find bar), the shared
+// text_editor widget pre-filled with the last search string so RETURN
+// re-runs it and editing refines it. The bar takes its exact height from
+// set_fixed_content_rows (the arming operation); focus moves to it. While
+// it is open the app owns the keyboard (field-mode commands first, then
+// the widget) — see run_event_loop.
+void open_find_field(wm::WindowManager &wm, review_set &set) {
+  if (set.find.field_open || set.main_pane == nullptr) {
+    return;  // already open (or no main pane to host the bar)
+  }
+  // Pre-fill with the last search string: RETURN re-runs it unchanged and
+  // editing refines it — TEDI's bar keeps its text across searches.
+  set.find.field.set_text(set.find.search_text);
+  set.find.field.set_cursor_position(
+      static_cast<int>(set.find.field.text().size()));
+
+  wm::Window &bar = wm.create_window(*set.main_pane, "Find text");
+  // The bar's exact height — one text line (Funky's SIZE = 1) — through
+  // the arming operation, so the layout re-runs with the request live.
+  wm.set_fixed_content_rows(bar, 1);
+  set.find_bar_window = &bar;
+  bar.on_close = [&set] {
+    // The CLOSE button can destroy the bar under the app's feet — the
+    // observation nulls and field mode ends (the search string lives on).
+    set.find_bar_window = nullptr;
+    set.find.field_open = false;
+  };
+  draw_find_field_canvas(wm, set);
+  wm.focus_window(bar);
+  set.find.field_open = true;
+}
+
+void close_find_field(wm::WindowManager &wm, review_set &set) {
+  if (!set.find.field_open) {
+    return;
+  }
+  set.find.field_open = false;
+  if (set.find_bar_window != nullptr) {
+    // close_window does NOT fire on_close — that notification belongs to
+    // the CLOSE-button path — so the app nulls its own observation here.
+    wm.close_window(*set.find_bar_window);
+    set.find_bar_window = nullptr;
+  }
+}
+
+// Search the selected file's display rows for the search text (TEDI's
+// find without history or pattern syntax). Repeats continue from the last
+// match — forwards past its end, backwards before its start; a first
+// search scans from the view edge (top forwards, bottom backwards). No
+// wrap: at the ends the search reports through the message line and the
+// string persists (TEDI-faithful, otedi.fky $search_forwards). Each
+// landing scrolls the match into view and redraws the canvas — the
+// highlight is cell content now.
+void run_find_command(wm::WindowManager &wm, review_set &set, bool forwards) {
+  find_state &find = set.find;
+  if (!find.has_search_string || find.search_text.empty() ||
+      set.main_window == nullptr) {
+    return;  // nothing to search for yet / no main window
+  }
+  const std::vector<diff_row> rows = selected_file_display_rows(set);
+  if (rows.empty()) {
+    return;
+  }
+
+  int start_row = 0;
+  if (find.match_row >= 0 && find.match_row < static_cast<int>(rows.size())) {
+    // A live match anchors the repeat: past its end / before its start.
+    if (forwards) {
+      start_row = find.match_row + 1;
+    } else {
+      start_row = find.match_row - 1;
+    }
+  } else {
+    // First search (or the match went stale with the content): scan from
+    // the view edge — the top forwards, one past the bottom backwards.
+    const int band_rows = set.main_window->viewport_height();
+    if (!forwards) {
+      start_row = std::max(0, static_cast<int>(rows.size()) - band_rows);
+    }
+  }
+
+  // The scan: rows in direction order, first occurrence of the byte
+  // substring wins. Byte semantics (documented): a match may start inside
+  // a multi-byte glyph — users search text, not stray bytes.
+  for (int step = 0; step < static_cast<int>(rows.size()); ++step) {
+    const int row_index = forwards ? start_row + step
+                                   : start_row - step;
+    if (row_index < 0 || row_index >= static_cast<int>(rows.size())) {
+      break;  // ran off the far end — the TEDI stop, reported below
+    }
+    const diff_row &row = rows[static_cast<std::size_t>(row_index)];
+    const std::size_t found = row.text.find(find.search_text);
+    if (found != std::string::npos) {
+      find.match_row = row_index;
+      find.match_column = static_cast<int>(found);
+      find.match_length = static_cast<int>(find.search_text.size());
+
+      // Scroll the match into view: the band top lands on the match row
+      // (clamped into the valid range — the same floor jump_to_diff uses).
+      const int band_rows = set.main_window->viewport_height();
+      const int max_first_row = std::max(
+          1, static_cast<int>(rows.size()) - std::max(1, band_rows) + 1);
+      set.main_window->first_visible_row =
+          std::clamp(row_index + 1, 1, max_first_row);
+
+      draw_main_content_into_canvas(wm, set);  // highlight rides the redraw
+      return;
+    }
+  }
+
+  // Nothing found in this direction: report and keep the string (the next
+  // CTRL_N/CTRL_P still works; ESC-free flow per TEDI).
+  wm.show_message(0, 5, "No matching string found");
+}
+
+// The field's canvas: the widget's line at the bar's content origin in
+// the scheme's colours. The canvas is one row tall (the fixed band's
+// content), wide as the viewport; the widget hard-cuts at that width.
+void draw_find_field_canvas(wm::WindowManager &wm, review_set &set) {
+  if (set.find_bar_window == nullptr) {
+    return;
+  }
+  wm::Window &bar = *set.find_bar_window;
+  const wm::colour_scheme &scheme = wm.current_colour_scheme();
+  bar.set_content_size(std::max(1, bar.viewport_width()), 1);
+  bar.canvas.set_bg_color(scheme.background_colour);
+  bar.canvas.set_fg_color(scheme.text_colour);
+  bar.canvas.clear_text_attributes();
+  bar.canvas.clear();
+  set.find.field.render(bar.canvas, 0, 0,
+                        std::max(1, bar.viewport_width()));
 }
 
 void paint_pane_chrome(term::Terminal &terminal,
@@ -1455,7 +1776,8 @@ void add_dview_menus(io::IoObject &io, wm::WindowManager &wm,
       "Review",
       {{"Next change (n)", [&set] { jump_selected_file_to_diff(set, 1); }},
        {"Previous change (p)",
-        [&set] { jump_selected_file_to_diff(set, -1); }}});
+        [&set] { jump_selected_file_to_diff(set, -1); }},
+       {"Find (ctrl-f)", [&wm, &set] { open_find_field(wm, set); }}});
   wm.add_menu("Help", {{"About", [&wm] {
                           wm.open_dialog(wm::Dialog{
                               "About",
@@ -1483,6 +1805,11 @@ void update_screen(io::IoObject &io, term::Terminal &terminal,
   if (set.list_window != nullptr &&
       set.list_window->viewport_width() != set.drawn_list_band_width) {
     draw_file_list_into_canvas(wm, set);
+  }
+  // The find bar's canvas follows the viewport width while open (a resize
+  // re-clips the widget's line; typing redraws at its key site too).
+  if (set.find.field_open) {
+    draw_find_field_canvas(wm, set);
   }
 
   std::string output = wm.update();
@@ -1512,6 +1839,41 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
       io.handle_events(events);       // runs the read->key transform in place
 
       for (auto &event : events) {
+        if (set.find.field_open && event->type == io::key_event_type) {
+          // Field mode: the app owns the keyboard while the bar is open
+          // (TEDI's bar window) — commands dispatch FIRST from the field
+          // table, then the widget takes the rest; every other key is
+          // swallowed. Mouse events still route to the WM below.
+          const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
+          switch (command_for_key(FIELD_MODE_BINDINGS, key_event->code)) {
+            case app_command::FIND_START_FORWARDS:
+            case app_command::FIND_START_BACKWARDS: {
+              // otedi's empty-bar rule (:3258): RETURN on an empty line
+              // just closes the bar — no search fires, the old string
+              // lives on for the cycling keys.
+              if (set.find.field.text().empty()) {
+                close_find_field(wm, set);
+                break;
+              }
+              set.find.search_text = set.find.field.text();
+              set.find.has_search_string = true;
+              const bool forwards =
+                  key_event->code != term::KC::CTRL_P;  // RETURN/CTRL_N fwd
+              close_find_field(wm, set);  // the bar closes when it fires
+              run_find_command(wm, set, forwards);
+              break;
+            }
+            case app_command::FIND_CANCEL:
+              close_find_field(wm, set);  // ESC cancels; string lives on
+              break;
+            default:
+              if (set.find.field.apply_key(*key_event)) {
+                draw_find_field_canvas(wm, set);  // the line follows typing
+              }
+              break;
+          }
+          continue;
+        }
         if (wm.handle_event(*event)) {
           continue;  // WM business: dialog grab, menus, buttons, navigation
                      // (arrow keys move the FOCUSED window's cursor — for
@@ -1522,11 +1884,29 @@ void run_event_loop(io::IoObject &io, term::Terminal &terminal,
           continue;
         }
         const term::KeyEvent *key_event = downcast<term::KeyEvent>(event);
-        if (key_event->code == term::KC::CTRL_Q) {
-          io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
-        } else if (key_event->code == 'n' || key_event->code == 'p') {
-          // Next / previous change block in the selected file.
-          jump_selected_file_to_diff(set, key_event->code == 'n' ? 1 : -1);
+        // Normal mode: the command table dispatches — the golden rule's
+        // payoff; redefining keys never touches this code.
+        switch (command_for_key(NORMAL_MODE_BINDINGS, key_event->code)) {
+          case app_command::QUIT:
+            io.exit(EXIT_SUCCESS);  // request only: the loop keeps pumping
+            break;
+          case app_command::NEXT_CHANGE:
+            jump_selected_file_to_diff(set, 1);  // next change block
+            break;
+          case app_command::PREV_CHANGE:
+            jump_selected_file_to_diff(set, -1);  // previous change block
+            break;
+          case app_command::FIND_OPEN:
+            open_find_field(wm, set);
+            break;
+          case app_command::FIND_NEXT:
+            run_find_command(wm, set, true);
+            break;
+          case app_command::FIND_PREVIOUS:
+            run_find_command(wm, set, false);
+            break;
+          default:
+            break;  // unbound keys pass through (none today)
         }
       }
 
