@@ -38,6 +38,11 @@ using namespace fkcpp;
 
 namespace {
 
+// The gutter's line-number colour: TEDI hard-codes its GREY across all
+// colour sets (basic/io/colours.fky) — the palette constant is the single
+// provenance; the app name carries the intent at every use site.
+constexpr uint32_t LINE_NUMBER_COLOUR = term::GREY;
+
 // Tab expansion for displayed content (settled 2027-01-01, after Michael's
 // Makefile report): a TAB character must never reach the wire — the cell
 // model is ONE code point per ONE column, and a raw tab byte makes the
@@ -1588,9 +1593,7 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
     // removed rows (they have no position in the after file). TEDI's GREY
     // number + space separator.
     if (gutter > 0) {
-      // TEDI hard-codes its line-number grey across all colour sets
-      // (basic/io/colours.fky: GREY) — the palette now carries it.
-      main_window->canvas.set_fg_color(term::GREY);
+      main_window->canvas.set_fg_color(LINE_NUMBER_COLOUR);
       const std::string number =
           row.after_number > 0
               ? pad_left(row.after_number, gutter - 1) + " "
