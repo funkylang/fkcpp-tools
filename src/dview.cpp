@@ -38,12 +38,6 @@ using namespace fkcpp;
 
 namespace {
 
-// TEDI's line-number grey verbatim (basic/io/colours.fky: GREY 0x808080) —
-// fkcpp's palette carries light/dark greys but not this mid one, so the
-// tool owns the gutter colour app-side. TEDI hard-codes it across all
-// colour sets (no scheme adaptation), and so do we.
-constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
-
 // Tab expansion for displayed content (settled 2027-01-01, after Michael's
 // Makefile report): a TAB character must never reach the wire — the cell
 // model is ONE code point per ONE column, and a raw tab byte makes the
@@ -98,10 +92,11 @@ int compute_list_pane_width(int terminal_width) {
     // The guarantee is reachable with a usable list: the fraction yields
     // to the cap, still inside the settled [15, 30] band.
     return std::clamp(std::min(quarter, cap), 15, 30);
+  } else {
+    // Too narrow for the guarantee at any usable list width: the ruling's
+    // territory ends — keep the settled [15, 30] distribution unchanged.
+    return std::clamp(quarter, 15, 30);
   }
-  // Too narrow for the guarantee at any usable list width: the ruling's
-  // territory ends — keep the settled [15, 30] distribution unchanged.
-  return std::clamp(quarter, 15, 30);
 }
 
 // The selection's 0-based index into the review set, derived from the list
@@ -114,30 +109,53 @@ int selected_file_index(const wm::Window &list_window);
 
 // Color theme for semantic tokens. Maps LEGEND NAMES (the server's type
 // vocabulary — indices are server-specific) to terminal colors; names not
-// listed here stay the scheme's text colour.
+// listed here stay the scheme's text colour. Adoption rule (settled
+// 2027-01-01): a field uses a named palette colour when one exists within
+// Δ0x01 per channel — keyword, comment, type and function match the Funky
+// palettes exactly; string and number have no neighbour within Δ1 in either
+// palette and stay app-owned.
 struct semantic_color_theme {
-  uint32_t keyword = 0x0000FF;   // blue
-  uint32_t string = 0x00AA00;    // green
-  uint32_t comment = 0x808080;   // grey
-  uint32_t number = 0xFF8000;    // orange
-  uint32_t type = 0x800080;      // purple
-  uint32_t function = 0x008080;  // teal
+  uint32_t keyword = term::BLUE;        // exact match (both palettes)
+  uint32_t string = 0x00AA00;           // app-owned: no match within Δ1
+  uint32_t comment = term::GREY;        // exact match (family GREY)
+  uint32_t number = 0xFF8000;           // app-owned: no match within Δ1
+  uint32_t type = term::DARK_MAGENTA;   // exact match (css name: PURPLE)
+  uint32_t function = term::DARK_CYAN;  // exact match (css name: TEAL)
 };
 
 // Diff line colors: removed lines get a red background, added/changed
-// lines green. Pale tints for the light scheme (black text stays readable),
-// muted darks for dark/blue (light text stays readable) — the WM scheme
-// carries only text/background, so the diff palette is app-owned.
+// lines green. The tint FAMILY is computed from the scheme's background —
+// the WM scheme carries only text/background, so the diff palette is
+// app-owned, and which family keeps text readable follows the background's
+// lightness, never its name (user-defined schemes classify correctly too).
 struct diff_colors {
   uint32_t removed_bg;
   uint32_t added_bg;
 };
 
+// Funky's is_dark test (basic/io/colours.fky): a colour whose R+G+B channel
+// sum falls under 0x180 reads as dark. All three TEDI presets land exactly
+// where the old name check put them: light (background sum 765) pale, dark
+// (64) and blue (255) muted.
+constexpr bool is_dark_colour(uint32_t colour) {
+  const uint32_t channel_sum =
+      ((colour >> 16) & 0xFF) + ((colour >> 8) & 0xFF) + (colour & 0xFF);
+  return channel_sum < 0x180;
+}
+
+// The dark-scheme diff tints: app-owned — checked against both complete
+// Funky palettes, no colour lies within the Δ0x01-per-channel adoption
+// rule. Muted darks keep light text readable on the dark/blue backgrounds.
+constexpr uint32_t REMOVED_BG_DARK = 0x5F1010;
+constexpr uint32_t ADDED_BG_DARK = 0x105F10;
+
 diff_colors diff_colors_for(const wm::colour_scheme &scheme) {
-  if (scheme.name == "light") {
-    return {0xFFC0C0, 0xC0FFC0};
+  if (is_dark_colour(scheme.background_colour)) {
+    return {REMOVED_BG_DARK, ADDED_BG_DARK};
+  } else {
+    // Exact palette matches (Δ0): pale red/green keep black text readable.
+    return {term::VERY_LIGHT_RED, term::VERY_LIGHT_GREEN};
   }
-  return {0x5F1010, 0x105F10};
 }
 
 // ---------------------------------------------------------------------------
@@ -416,11 +434,6 @@ std::vector<std::string> split_into_lines(const std::string &text);
 void bring_up_terminal(io::IoObject &io,
                        term::Terminal &terminal);
 
-// Resolve the review set BEFORE the WM comes up — a bad path or git
-// failure reports through the message line + log and exits cleanly.
-review_set resolve_review_set_or_fail(const std::string &path_argument,
-                                      io::IoObject &io);
-
 // The per-language dispatch data: load the config files into the session
 // index once (startup). Warnings go to the log channel; a missing config
 // directory or a bad file never stops the run — those extensions simply
@@ -551,21 +564,29 @@ int main(int argument_count, char **arguments) {
   bring_up_terminal(io, terminal);
 
   // Resolve the review set BEFORE the WM comes up — a bad path or git
-  // failure reports through the message line + log and exits cleanly.
+  // failure exits through the protocol: io.exit posts the announcement,
+  // attempt_exit drains the queue, finalizes, announces and terminates.
+  // (A bare return would rely on ~IoObject's best-effort flush; a log +
+  // raw stderr pair double-reported one failure across two channels.)
   std::string path_argument = (argument_count == 2) ? arguments[1] : ".";
   review_set set;
   try {
-    set = resolve_review_set_or_fail(path_argument, io);
+    set = resolve_review_set(path_argument);
   } catch (const std::exception &error) {
-    io.log(std::string("dview: ") + error.what());
-    std::cerr << "dview: " << error.what() << "\n";
-    return EXIT_FAILURE;
+    io.exit(EXIT_FAILURE, std::string("dview: ") + error.what());
+    for (;;) {
+      auto events = io.get_events();  // attempt_exit fires once drained
+      (void)events;
+    }
   }
 
   if (set.files.empty()) {
     io.log("dview: no files to review (clean tree, no HEAD changes)");
-    std::cerr << "dview: nothing to review\n";
-    return EXIT_SUCCESS;
+    io.exit(EXIT_SUCCESS);
+    for (;;) {
+      auto events = io.get_events();
+      (void)events;
+    }
   }
 
   // Per-language dispatch: the config files load once per session (a
@@ -641,19 +662,6 @@ std::string run_git(const std::string &repository,
     throw std::runtime_error(failed);
   }
   return output;
-}
-
-review_set resolve_review_set_or_fail(const std::string &path_argument,
-                                      io::IoObject &io) {
-  // Wrap resolve_review_set with io-logged failure reporting. The raw
-  // resolver throws on git failures; this variant logs and rethrows so
-  // main can exit cleanly.
-  try {
-    return resolve_review_set(path_argument);
-  } catch (const std::exception &error) {
-    io.log(std::string("dview: review set resolution failed: ") + error.what());
-    throw;  // let main handle the exit
-  }
 }
 
 // The config directories in load order — packaged tiers first, user
@@ -930,8 +938,9 @@ int selected_target_index(const wm::Window &commit_window) {
   // on the commit window: 1-based cursor to 0-based index, no cursor = -1.
   if (!commit_window.cursor_row.has_value()) {
     return -1;
+  } else {
+    return *commit_window.cursor_row - 1;
   }
-  return *commit_window.cursor_row - 1;
 }
 
 // The diff-table cell cap (self-review 2027-01-01, finding 3): the LCS
@@ -1298,8 +1307,9 @@ int selected_file_index(const wm::Window &list_window) {
   // parity). A missing cursor (empty list / closed window) = -1.
   if (!list_window.cursor_row.has_value()) {
     return -1;
+  } else {
+    return *list_window.cursor_row - 1;
   }
-  return *list_window.cursor_row - 1;
 }
 
 void draw_file_list_into_canvas(wm::WindowManager &wm, review_set &set) {
@@ -1578,7 +1588,9 @@ void draw_main_content_into_canvas(wm::WindowManager &wm,
     // removed rows (they have no position in the after file). TEDI's GREY
     // number + space separator.
     if (gutter > 0) {
-      main_window->canvas.set_fg_color(LINE_NUMBER_GREY);
+      // TEDI hard-codes its line-number grey across all colour sets
+      // (basic/io/colours.fky: GREY) — the palette now carries it.
+      main_window->canvas.set_fg_color(term::GREY);
       const std::string number =
           row.after_number > 0
               ? pad_left(row.after_number, gutter - 1) + " "

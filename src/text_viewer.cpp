@@ -37,12 +37,6 @@ using namespace fkcpp;
 
 namespace {
 
-// TEDI's line-number grey verbatim (basic/io/colours.fky: GREY 0x808080) —
-// fkcpp's palette carries light/dark greys but not this mid one, so the
-// viewer owns the gutter colour app-side. TEDI hard-codes it across all
-// colour sets (no scheme adaptation), and so do we.
-constexpr uint32_t LINE_NUMBER_GREY = 0x808080;
-
 // Tab expansion for displayed content (settled 2027-01-01, after Michael's
 // Makefile report — the same fix dview carries): a TAB character must never
 // reach the wire — the cell model is ONE code point per ONE column, and a
@@ -158,8 +152,9 @@ namespace {
 int line_number_gutter_width(const viewed_file &file) {
   if (!file.show_line_numbers) {
     return 0;
+  } else {
+    return static_cast<int>(std::to_string(file.lines.size()).size()) + 1;
   }
-  return static_cast<int>(std::to_string(file.lines.size()).size()) + 1;
 }
 
 // The number right-aligned in `width` columns — Funky's
@@ -255,7 +250,9 @@ void draw_file_into_canvas(viewed_file &file,
       // TEDI's add_line_number: GREY number right-aligned in the digit
       // columns, then the space separator; the text colour returns for
       // the line itself.
-      window.canvas.set_fg_color(LINE_NUMBER_GREY);
+      // TEDI hard-codes its line-number grey across all colour sets
+      // (basic/io/colours.fky: GREY) — the palette now carries it.
+      window.canvas.set_fg_color(term::GREY);
       window.canvas.draw_text(
           0, row, pad_left(static_cast<int>(i + 1), gutter - 1) + " ");
       window.canvas.set_fg_color(scheme.text_colour);
